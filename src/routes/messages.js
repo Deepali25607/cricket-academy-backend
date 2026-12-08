@@ -14,7 +14,7 @@ import { can, permissionsFor } from '../permissions.js';
  *   any message later. Every moderation action is audited.
  */
 const router = Router();
-const ADMINS = ['admin', 'super_admin'];
+const ADMINS = ['admin'];
 /** Moderators: admins whose role includes message moderation. */
 const isMod = (user) => ADMINS.includes(user.role) && can(user, 'messages.moderate');
 const MAX_PER_HOUR = 30;
@@ -210,7 +210,7 @@ function addMessage(user, t, body) {
 
 function afterSend(user, t, msg) {
   if (msg.status === 'visible') return announce(t, user.id, user.name);
-  const admins = db.prepare("SELECT id, role, custom_role_id FROM users WHERE role IN ('admin','super_admin') AND status = 'active'").all().filter((u) => isMod({ ...u, permissions: permissionsFor(u) })).map((r) => r.id);
+  const admins = db.prepare("SELECT id, role, custom_role_id FROM users WHERE role IN ('admin') AND status = 'active'").all().filter((u) => isMod({ ...u, permissions: permissionsFor(u) })).map((r) => r.id);
   notify(admins, 'message', `A message from ${user.name} about ${t.student_name.split(' ')[0]} is waiting for review (${msg.reason.toLowerCase()}).`);
 }
 

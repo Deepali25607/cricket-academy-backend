@@ -12,7 +12,6 @@ import { requirePerm, can, permissionsFor } from '../permissions.js';
  * needs changing; an Admin approves a single-use unlock that expires after `editUnlockHours`.
  */
 const router = Router();
-const ADMINS = ['admin', 'super_admin'];
 
 /** An approved, unexpired, unused unlock for this evaluation (optionally for one coach). */
 export function activeUnlock(evaluationId, userId) {
@@ -66,7 +65,7 @@ router.post('/', requireRole('coach'), requirePerm('sessions.record'), (req, res
       .run(e.id, req.user.id, reason.trim().slice(0, 500), nowIso()).lastInsertRowid
   );
   audit(req.user.id, 'edit_request', id, 'create', null, { evaluationId: e.id }, req.ip);
-  const admins = db.prepare("SELECT id, role, custom_role_id FROM users WHERE role IN ('admin','super_admin') AND status = 'active'").all().filter((u) => can({ ...u, permissions: permissionsFor(u) }, 'evaluations.override')).map((r) => r.id);
+  const admins = db.prepare("SELECT id, role, custom_role_id FROM users WHERE role IN ('admin') AND status = 'active'").all().filter((u) => can({ ...u, permissions: permissionsFor(u) }, 'evaluations.override')).map((r) => r.id);
   notify(admins, 'edit_request', `${req.user.name} asked to edit a locked ${e.discipline} evaluation: “${reason.trim().slice(0, 80)}”`);
   res.status(201).json({ id });
 });

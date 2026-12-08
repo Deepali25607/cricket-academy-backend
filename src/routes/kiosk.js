@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
-import { db, tx, nowIso, audit } from '../db.js';
-import { requireRole } from '../auth.js';
+import { db, tx, nowIso, audit, currentTenant } from '../db.js';
+import { tenantBySlug, inTenant, tenantHasFeature } from '../tenants.js';
 import { getConfig } from '../config.js';
 import { recordCheckIn, recordCheckOut } from '../attendance.js';
 import { decide, isEmbedding } from '../face/core.js';
@@ -14,7 +14,6 @@ import { requirePerm } from '../permissions.js';
  * and out. It authenticates with a pairing token (stored hashed), not a user account, and can only
  * auto-mark confident matches; anything borderline is sent to a coach.
  */
-const ADMINS = ['admin', 'super_admin'];
 const hashToken = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 const OPEN_BEFORE_MIN = 30;
 const OPEN_AFTER_MIN = 60;
@@ -40,7 +39,9 @@ kioskAdmin.post('/', requirePerm('branches.manage'), (req, res) => {
   if (!label) throw new HttpError(400, 'Give the kiosk a name, e.g. “Main gate tablet”');
   if (branchId && !db.prepare('SELECT 1 FROM branches WHERE id = ? AND active = 1').get(branchId)) throw new HttpError(400, 'Unknown branch');
   if (!branchId && db.prepare('SELECT 1 FROM branches WHERE active = 1').get()) throw new HttpError(400, 'Choose the branch this kiosk stands in');
-  const token = `ck_${crypto.randomBytes(24).toString('base64url')}`;
+  // The academy is part of the code so the tablet needs nothing else to find it.
+  const t = currentTenant();
+  const token = `ck_${t ? `${t.slug}.` : ''}${crypto.randomBytes(24).toString('base64url')}`;
   const id = Number(
     db
       .prepare('INSERT INTO kiosks (label, branch_id, token_hash, created_by, created_at) VALUES (?,?,?,?,?)')
@@ -64,6 +65,7 @@ export const kioskPublic = Router();
 
 const hits = new Map();
 function rateLimit(kioskId) {
+  kioskId = `${currentTenant()?.id ?? 0}:${kioskId}`;
   const now = Date.now();
   const recent = (hits.get(kioskId) ?? []).filter((t) => now - t < 60000);
   if (recent.length >= 40) throw new HttpError(429, 'Too many scans. Wait a moment.');
@@ -71,13 +73,33 @@ function rateLimit(kioskId) {
   hits.set(kioskId, recent);
 }
 
+/** Pairing codes look like ck_<academy>.<secret>; single-academy installs use ck_<secret>. */
+const academyOfToken = (token) => {
+  const m = /^ck_([a-z0-9-]+)./i.exec(String(token ?? ''));
+  return m ? tenantBySlug(m[1]) : null;
+};
+
 kioskPublic.use((req, _res, next) => {
   const token = req.get('x-kiosk-token');
-  const k = token && db.prepare('SELECT * FROM kiosks WHERE token_hash = ? AND revoked_at IS NULL').get(hashToken(token));
-  if (!k) return next(new HttpError(401, 'This kiosk is not paired. Ask an admin for a pairing code.'));
-  db.prepare('UPDATE kiosks SET last_seen = ? WHERE id = ?').run(nowIso(), k.id);
-  req.kiosk = k;
-  next();
+  const notPaired = new HttpError(401, 'This kiosk is not paired. Ask an admin for a pairing code.');
+  const tenant = academyOfToken(token);
+  const check = () => {
+    const k = token && db.prepare('SELECT * FROM kiosks WHERE token_hash = ? AND revoked_at IS NULL').get(hashToken(token));
+    if (!k) return next(notPaired);
+    if (tenant && !tenant.access().usable) return next(new HttpError(402, 'This academy’s subscription is not active. Ask an admin.', 'subscription_inactive'));
+    if (!tenantHasFeature('kiosk')) return next(new HttpError(403, 'The gate kiosk is not included in this academy’s plan.', 'plan_feature'));
+    db.prepare('UPDATE kiosks SET last_seen = ? WHERE id = ?').run(nowIso(), k.id);
+    req.kiosk = k;
+    req.tenant = tenant;
+    next();
+  };
+  if (tenant) return inTenant(tenant, check);
+  if (/^ck_[a-z0-9-]+./i.test(String(token ?? ''))) return next(notPaired); // an academy that no longer exists
+  try {
+    return check();
+  } catch {
+    return next(notPaired); // no academy selected (multi-academy server, old-style code)
+  }
 });
 
 const minutes = (hhmm) => {

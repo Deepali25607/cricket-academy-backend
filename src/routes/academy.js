@@ -5,6 +5,7 @@ import { visibleBatchIds } from '../access.js';
 import { HttpError } from '../util.js';
 import { deleteTemplate, notifyTemplateDeleted } from './face.js';
 import { requirePerm, can } from '../permissions.js';
+import { assertWithinLimit } from '../tenants.js';
 import { assignRole } from './roles.js';
 
 const router = Router();
@@ -73,7 +74,7 @@ router.put('/batches/:id', requirePerm('batches.manage'), (req, res) => {
 
 /* ---------- Coaches (FR-B02) ---------- */
 
-router.get('/coaches', requireRole('admin', 'manager', 'super_admin'), (_req, res) => {
+router.get('/coaches', requireRole('admin', 'manager'), (_req, res) => {
   const coaches = db
     .prepare(
       `SELECT c.*, u.name, u.email, u.mobile, u.status, u.mfa_enabled_at IS NOT NULL AS mfa,
@@ -101,14 +102,18 @@ router.get('/users', requirePerm('staff.manage'), (req, res) => {
   res.json({ users });
 });
 
-const CREATABLE = { admin: ['coach', 'parent', 'admin', 'manager'], super_admin: ['coach', 'parent', 'admin', 'manager', 'super_admin'] };
+const CREATABLE = ['coach', 'parent', 'admin', 'manager'];
+/** Admin accounts can do anything, so only someone who may change roles can create or manage them. */
+const ownerLevel = (user) => can(user, 'roles.manage');
 
 /** Create staff accounts. Students are created via /students so their profile is set up too. */
 router.post('/users', requirePerm('staff.manage'), (req, res) => {
   const { name, email, mobile, role, specialization, certifications, experience_years, branch_id } = req.body ?? {};
   const branchId = role === 'manager' && branch_id ? Number(branch_id) : null;
   if (branchId && !db.prepare('SELECT 1 FROM branches WHERE id = ?').get(branchId)) throw new HttpError(400, 'Unknown branch');
-  if (!CREATABLE[req.user.role].includes(role)) throw new HttpError(403, `You cannot create ${role} accounts`);
+  if (!CREATABLE.includes(role)) throw new HttpError(403, `You cannot create ${role} accounts`);
+  if (role === 'admin' && !ownerLevel(req.user)) throw new HttpError(403, 'Only a full Admin can create admin accounts');
+  if (['coach', 'admin', 'manager'].includes(role)) assertWithinLimit('staff');
   if (!name?.trim() || !/^\S+@\S+\.\S+$/.test(email ?? '')) throw new HttpError(400, 'name and a valid email are required');
   if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email.trim())) throw new HttpError(409, 'Email already in use');
 
@@ -134,14 +139,21 @@ router.post('/users', requirePerm('staff.manage'), (req, res) => {
   res.status(201).json({ id, credentials: { email: email.trim(), password } });
 });
 
-/** Soft delete / reactivate (FR-A09). Admins cannot touch Super Admin accounts. */
+/** Soft delete / reactivate (FR-A09). Only a full Admin can change another admin's account. */
 router.patch('/users/:id/status', requirePerm('staff.manage', 'players.manage'), (req, res) => {
   const id = Number(req.params.id);
   const { status } = req.body ?? {};
   if (!['active', 'inactive'].includes(status)) throw new HttpError(400, 'status must be active or inactive');
   const target = db.prepare('SELECT id, role, status FROM users WHERE id = ?').get(id);
   if (!target) throw new HttpError(404, 'User not found');
-  if (target.role === 'super_admin' && req.user.role !== 'super_admin') throw new HttpError(403, 'Only a Super Admin can change this account');
+  if (target.role === 'admin' && !ownerLevel(req.user)) throw new HttpError(403, 'Only a full Admin can change an admin account');
+  // Someone must always be able to run the academy.
+  if (status === 'inactive' && target.role === 'admin' && !db.prepare("SELECT 1 FROM users WHERE role = 'admin' AND custom_role_id IS NULL AND status = 'active' AND id <> ?").get(id))
+    throw new HttpError(400, 'This is the last full Admin. Make someone else an Admin first.');
+  if (status === 'active' && target.status !== 'active') {
+    if (target.role === 'student') assertWithinLimit('players');
+    if (['coach', 'admin', 'manager'].includes(target.role)) assertWithinLimit('staff');
+  }
   const isPlayerSide = ['student', 'parent'].includes(target.role);
   if (!can(req.user, isPlayerSide ? 'players.manage' : 'staff.manage')) throw new HttpError(403, 'You do not have access to this');
   if (id === req.user.id) throw new HttpError(400, 'You cannot change your own status');
@@ -185,8 +197,7 @@ router.post('/users/:id/mfa-reset', requirePerm('staff.manage'), (req, res) => {
   const target = db.prepare('SELECT id, role, mfa_enabled_at FROM users WHERE id = ?').get(id);
   if (!target) throw new HttpError(404, 'User not found');
   if (id === req.user.id) throw new HttpError(400, 'Use your own security settings instead');
-  if (['admin', 'super_admin'].includes(target.role) && req.user.role !== 'super_admin')
-    throw new HttpError(403, 'Only a Super Admin can reset an admin account');
+  if (target.role === 'admin' && !ownerLevel(req.user)) throw new HttpError(403, 'Only a full Admin can reset an admin account');
   if (!target.mfa_enabled_at) throw new HttpError(400, 'Two-step sign-in is not on for this account');
   db.prepare('UPDATE users SET mfa_secret = NULL, mfa_enabled_at = NULL, mfa_last_step = NULL, mfa_recovery = NULL WHERE id = ?').run(id);
   audit(req.user.id, 'user', id, 'mfa_reset', null, null, req.ip);

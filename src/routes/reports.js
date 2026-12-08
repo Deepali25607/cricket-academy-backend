@@ -17,9 +17,9 @@ function send(res, buf, type, name) {
   res.send(buf);
 }
 
-router.get('/reports', requireRole('coach', 'admin', 'manager', 'super_admin'), requirePerm('reports.view'), (req, res) => res.json({ reports: catalogueFor(req.user) }));
+router.get('/reports', requireRole('coach', 'admin', 'manager'), requirePerm('reports.view'), (req, res) => res.json({ reports: catalogueFor(req.user) }));
 
-router.get('/reports/:id', requireRole('coach', 'admin', 'manager', 'super_admin'), requirePerm('reports.view'), async (req, res) => {
+router.get('/reports/:id', requireRole('coach', 'admin', 'manager'), requirePerm('reports.view'), async (req, res) => {
   const format = req.query.format ?? 'json';
   if (format !== 'json' && !can(req.user, 'reports.export')) throw new HttpError(403, 'You can view reports but not download them');
   const report = runReport(req.params.id, req.user, req.query);

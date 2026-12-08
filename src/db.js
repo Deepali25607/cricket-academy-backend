@@ -1,14 +1,97 @@
 import { DatabaseSync } from 'node:sqlite';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
+
+/**
+ * Multi-tenant storage. Every academy (organization) has its own SQLite database; the platform
+ * database (src/platform/store.js) only knows the academies, plans and subscriptions.
+ * `db` always points at the database of the academy the current request belongs to, so no
+ * query can reach another academy's rows. Requests pick their academy in requireAuth.
+ *
+ * Single-database mode: when DB_PATH is set (tests, or a one-academy install), that file is used
+ * whenever no academy has been selected.
+ */
 
 export const DATA_DIR = path.join(import.meta.dirname, '..', 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-export const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'academy.db');
-export const db = new DatabaseSync(DB_PATH);
+const als = new AsyncLocalStorage();
+const migrations = [];
+const opened = new Set();
 
-db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+/** Run fn with `db` pointing at this database handle (and, optionally, its academy). */
+export const withDb = (handle, fn, tenant = null) => als.run({ db: handle, tenant }, fn);
+/** The academy the current request belongs to, or null (single-database mode). */
+export const currentTenant = () => als.getStore()?.tenant ?? null;
+
+/** Schema changes run on every academy database when it is opened (and on open ones when added). */
+export function migration(fn) {
+  migrations.push(fn);
+  for (const h of opened) withDb(h, fn);
+}
+
+/** Open an academy database and bring its schema up to date. */
+export function openDatabase(file) {
+  const handle = new DatabaseSync(file);
+  handle.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  withDb(handle, () => {
+    for (const m of migrations) m();
+  });
+  opened.add(handle);
+  return handle;
+}
+
+let fallback = null;
+export const singleDatabaseMode = () => Boolean(process.env.DB_PATH);
+function current() {
+  const store = als.getStore();
+  if (store) return store.db;
+  if (process.env.DB_PATH) return (fallback ??= openDatabase(process.env.DB_PATH));
+  throw new Error('No academy database selected');
+}
+
+export const db = new Proxy(
+  {},
+  {
+    get(_target, key) {
+      const handle = current();
+      const value = handle[key];
+      return typeof value === 'function' ? value.bind(handle) : value;
+    },
+  }
+);
+
+const statementCache = new WeakMap();
+/**
+ * Prepared statements kept per academy database. Access q.name to get the statement for the
+ * current academy; it is prepared the first time that academy needs it.
+ */
+export function lazyStatements(sqlByName) {
+  return new Proxy(
+    {},
+    {
+      get(_target, name) {
+        const handle = current();
+        let cache = statementCache.get(handle);
+        if (!cache) statementCache.set(handle, (cache = new Map()));
+        const sql = sqlByName[name];
+        let st = cache.get(sql);
+        if (!st) cache.set(sql, (st = handle.prepare(sql)));
+        return st;
+      },
+    }
+  );
+}
+
+/** Add a column to an existing table if it isn't there yet (lightweight migration). */
+export function addColumn(table, column, ddl) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+}
+
+/* ---------- Academy schema ---------- */
+migration(() => {
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
@@ -316,11 +399,6 @@ CREATE INDEX IF NOT EXISTS idx_leave_student ON leave_requests(student_id, statu
 CREATE INDEX IF NOT EXISTS idx_scanlog_created ON face_scan_log(created_at);
 `);
 
-/** Add a column to an existing table if it isn't there yet (lightweight migration). */
-function addColumn(table, column, ddl) {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
-  if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
-}
 addColumn('attendance', 'confidence', 'REAL');
 addColumn('attendance', 'device_id', 'TEXT');
 addColumn('attendance', 'check_in_at', 'TEXT');
@@ -455,6 +533,22 @@ addColumn('users', 'mfa_recovery', 'TEXT');
 addColumn('users', 'branch_id', 'INTEGER REFERENCES branches(id)');
 addColumn('coaches', 'is_head', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('evaluations', 'review_status', 'TEXT');
+
+// Google / Apple accounts connected to academy accounts (see src/oauth.js).
+db.exec(`
+CREATE TABLE IF NOT EXISTS oauth_links (
+  id INTEGER PRIMARY KEY,
+  provider TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  UNIQUE (provider, subject),
+  UNIQUE (provider, user_id)
+);
+`);
+});
 
 /** Run fn inside a transaction; rolls back if it throws. */
 export function tx(fn) {

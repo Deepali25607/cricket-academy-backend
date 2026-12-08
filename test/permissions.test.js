@@ -34,7 +34,7 @@ test('built-in roles get new permissions once, without undoing a Super Admin’s
   assert.ok(!after.granted.includes('staff.manage'), 'removed permission stays removed');
 });
 
-test('a custom role only applies to its own base role; super admin has everything', () => {
+test('a custom role only applies to its own base role; the built-in Admin has everything', () => {
   const id = Number(
     db
       .prepare("INSERT INTO roles (name, base_role, builtin, permissions, created_at) VALUES ('Assistant', 'coach', 0, ?, 'now')")
@@ -44,6 +44,11 @@ test('a custom role only applies to its own base role; super admin has everythin
   // An admin pointed at a coach role falls back to the built-in admin role.
   assert.ok(permissionsFor({ role: 'admin', custom_role_id: id }).includes('batches.manage'));
   assert.equal(permissionsFor({ role: 'super_admin' }).length, PERMISSIONS.length);
-  assert.ok(can({ role: 'super_admin' }, 'face.delete'));
+  const owner = { role: 'admin', custom_role_id: null };
+  assert.equal(permissionsFor(owner).length, PERMISSIONS.length);
+  assert.ok(can({ ...owner, permissions: permissionsFor(owner) }, 'backups.manage'));
+  // An admin-based custom role only has what it was given.
+  const fo = Number(db.prepare("INSERT INTO roles (name, base_role, builtin, permissions, created_at) VALUES ('Desk', 'admin', 0, ?, 'now')").run(JSON.stringify({ granted: ['players.manage'], seen: [] })).lastInsertRowid);
+  assert.deepEqual(permissionsFor({ role: 'admin', custom_role_id: fo }), ['players.manage']);
   assert.ok(!can({ role: 'coach', permissions: ['leave.approve'] }, 'face.delete'));
 });

@@ -1,9 +1,13 @@
 import { Router } from 'express';
-import { db, audit } from '../db.js';
-import { requireRole } from '../auth.js';
+import { db, audit, currentTenant } from '../db.js';
+import { pdb } from '../platform/store.js';
 import { getConfig, saveConfig } from '../config.js';
 import { HttpError } from '../util.js';
 import { requirePerm } from '../permissions.js';
+import { usage } from '../tenants.js';
+import { FEATURES, LIMITS, listPlans } from '../platform/plans.js';
+import { history } from '../platform/subscriptions.js';
+import { platformSettings } from '../platform/store.js';
 
 const router = Router();
 
@@ -42,7 +46,7 @@ function validateWeights(obj, keys, name) {
   return out;
 }
 
-router.put('/config', requireRole('super_admin'), (req, res) => {
+router.put('/config', requirePerm('settings.manage'), (req, res) => {
   const before = getConfig();
   const b = req.body ?? {};
   const cfg = structuredClone(before);
@@ -133,6 +137,12 @@ router.put('/config', requireRole('super_admin'), (req, res) => {
     };
   }
   saveConfig(cfg);
+  // The academy's name in the platform console follows its own setting.
+  const t = currentTenant();
+  if (t && cfg.academyName !== before.academyName) {
+    pdb.prepare('UPDATE organizations SET name = ?, updated_at = ? WHERE id = ?').run(cfg.academyName, new Date().toISOString(), t.id);
+    t.name = cfg.academyName;
+  }
   // Scores are computed from raw evaluations at read time, so new weights apply immediately (§8.8).
   audit(req.user.id, 'config', null, 'update', before, cfg, req.ip);
   res.json({ config: cfg });
@@ -149,6 +159,24 @@ router.get('/audit', requirePerm('audit.view'), (req, res) => {
     )
     .all(...(entity ? [entity] : []));
   res.json({ entries: rows });
+});
+
+/* ---------- This academy's subscription (read-only; the platform owner changes it) ---------- */
+
+router.get('/subscription', requirePerm('settings.manage', 'roles.manage', 'backups.manage'), (_req, res) => {
+  const t = currentTenant();
+  if (!t) throw new HttpError(404, 'No subscription in this setup');
+  const { storedStatus: _s, ...access } = t.access();
+  res.json({
+    subscription: access,
+    usage: usage(),
+    features: FEATURES,
+    limits: LIMITS,
+    // What the academy could move to; the platform owner makes the change.
+    plans: listPlans({ activeOnly: true }).map((p) => ({ id: p.id, name: p.name, description: p.description, price: p.price, currency: p.currency, billingMonths: p.billing_months, features: p.features, limits: p.limits })),
+    history: history(t.id).map((e) => ({ type: e.type, from: e.from_plan, to: e.to_plan, periodEnd: e.period_end, at: e.created_at })),
+    supportEmail: platformSettings().supportEmail,
+  });
 });
 
 export default router;

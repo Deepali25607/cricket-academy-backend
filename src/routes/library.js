@@ -7,7 +7,7 @@ import { requirePerm } from '../permissions.js';
 const router = Router();
 
 /** Active evaluation checklist templates with parameters and rubrics (FR-D01, FR-D02). */
-router.get('/templates', requireRole('coach', 'admin', 'manager', 'super_admin'), (_req, res) => {
+router.get('/templates', requireRole('coach', 'admin', 'manager'), (_req, res) => {
   const templates = db.prepare('SELECT * FROM templates WHERE active = 1 ORDER BY discipline').all();
   const params = db.prepare('SELECT * FROM template_params WHERE template_id = ? ORDER BY sort');
   res.json({ templates: templates.map((t) => ({ ...t, params: params.all(t.id) })) });

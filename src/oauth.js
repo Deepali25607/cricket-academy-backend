@@ -14,19 +14,7 @@ import { signToken, verifyToken } from './auth.js';
  *   APPLE_REDIRECT_URI – the return URL registered on that Services ID (popup mode still needs one)
  */
 
-db.exec(`
-CREATE TABLE IF NOT EXISTS oauth_links (
-  id INTEGER PRIMARY KEY,
-  provider TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  email TEXT,
-  created_at TEXT NOT NULL,
-  last_used_at TEXT,
-  UNIQUE (provider, subject),
-  UNIQUE (provider, user_id)
-);
-`);
+// The oauth_links table is part of the academy schema (src/db.js).
 
 export const PROVIDERS = {
   google: {

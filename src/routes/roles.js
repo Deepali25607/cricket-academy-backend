@@ -1,12 +1,12 @@
 import { Router } from 'express';
 import { db, tx, nowIso, audit } from '../db.js';
-import { requireRole } from '../auth.js';
-import { PERMISSIONS, BASE_ROLES, clampPermissions, listRoles, requirePerm, can } from '../permissions.js';
+import { PERMISSIONS, BASE_ROLES, clampPermissions, listRoles, requirePerm, can, isFullAdmin } from '../permissions.js';
+import { requireFeature, tenantHasFeature } from '../tenants.js';
 import { HttpError } from '../util.js';
 
-/** Roles & permissions (FR-A06). Super Admins edit; staff managers read so they can assign roles. */
+/** Roles & permissions (FR-A06). Full Admins edit; staff managers read so they can assign roles. */
 const router = Router();
-const EDITABLE_BASES = BASE_ROLES; // super_admin is fixed: always everything
+const EDITABLE_BASES = BASE_ROLES; // the built-in Admin is fixed: always everything
 
 router.get('/', requirePerm('staff.manage'), (_req, res) => {
   res.json({ roles: listRoles(), permissions: PERMISSIONS });
@@ -23,7 +23,7 @@ function validate(body, base) {
   return { name, description: String(body?.description ?? '').trim().slice(0, 200) || null, permissions: clampPermissions(base, body.permissions) };
 }
 
-router.post('/', requireRole('super_admin'), (req, res) => {
+router.post('/', requirePerm('roles.manage'), requireFeature('custom_roles'), (req, res) => {
   const base = req.body?.base_role;
   if (!EDITABLE_BASES.includes(base) || ['student', 'parent'].includes(base)) throw new HttpError(400, 'Custom roles are based on Coach, Admin or Manager');
   const r = validate(req.body, base);
@@ -38,9 +38,10 @@ router.post('/', requireRole('super_admin'), (req, res) => {
   res.status(201).json({ id });
 });
 
-router.put('/:id', requireRole('super_admin'), (req, res) => {
+router.put('/:id', requirePerm('roles.manage'), (req, res) => {
   const row = db.prepare('SELECT * FROM roles WHERE id = ?').get(Number(req.params.id));
   if (!row) throw new HttpError(404, 'Role not found');
+  if (row.builtin && row.base_role === 'admin') throw new HttpError(400, 'The Admin role always has every permission. Create a custom admin-based role to limit someone.');
   const r = validate({ ...req.body, name: row.builtin ? row.name : req.body?.name }, row.base_role);
   if (!row.builtin && db.prepare('SELECT 1 FROM roles WHERE name = ? AND id <> ?').get(r.name, row.id)) throw new HttpError(409, 'A role with this name exists');
   const before = JSON.parse(row.permissions);
@@ -55,7 +56,7 @@ router.put('/:id', requireRole('super_admin'), (req, res) => {
   res.json({ ok: true });
 });
 
-router.delete('/:id', requireRole('super_admin'), (req, res) => {
+router.delete('/:id', requirePerm('roles.manage'), (req, res) => {
   const row = db.prepare('SELECT * FROM roles WHERE id = ?').get(Number(req.params.id));
   if (!row) throw new HttpError(404, 'Role not found');
   if (row.builtin) throw new HttpError(400, 'Built-in roles cannot be deleted');
@@ -73,8 +74,11 @@ router.delete('/:id', requireRole('super_admin'), (req, res) => {
 export function assignRole(actor, userId, customRoleId, ip) {
   const target = db.prepare('SELECT id, role, custom_role_id FROM users WHERE id = ?').get(userId);
   if (!target) throw new HttpError(404, 'User not found');
-  if (target.role === 'super_admin') throw new HttpError(400, 'Super Admins always have every permission');
-  if (target.role === 'admin' && actor.role !== 'super_admin') throw new HttpError(403, 'Only a Super Admin can change an admin’s role');
+  if (target.role === 'admin' && !can(actor, 'roles.manage')) throw new HttpError(403, 'Only a full Admin can change an admin’s role');
+  if (customRoleId && !tenantHasFeature('custom_roles')) throw new HttpError(403, 'Custom roles are not included in your academy’s plan', 'plan_feature');
+  // Moving the last full Admin into a limited role would leave nobody able to run the academy.
+  if (customRoleId && isFullAdmin(target) && !db.prepare("SELECT 1 FROM users WHERE role = 'admin' AND custom_role_id IS NULL AND status = 'active' AND id <> ?").get(target.id))
+    throw new HttpError(400, 'This is the last full Admin. Make someone else an Admin first.');
   if (target.id === actor.id) throw new HttpError(400, 'You cannot change your own role');
   let role = null;
   if (customRoleId) {

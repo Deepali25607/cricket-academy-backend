@@ -6,6 +6,7 @@ import { academySnapshot } from '../scoring/engine.js';
 import { buildProfile } from '../scoring/profile.js';
 import { HttpError, ageGroupFor, today } from '../util.js';
 import { requirePerm } from '../permissions.js';
+import { assertWithinLimit } from '../tenants.js';
 
 const router = Router();
 const ROLES = ['batsman', 'bowler', 'all-rounder', 'wicket-keeper'];
@@ -101,7 +102,10 @@ function createStudent(input, actor) {
 }
 
 router.post('/', requirePerm('players.manage'), (req, res) => {
-  const result = tx(() => createStudent(req.body ?? {}, req.user));
+  const result = tx(() => {
+    assertWithinLimit('players');
+    return createStudent(req.body ?? {}, req.user);
+  });
   res.status(201).json(result);
 });
 
@@ -112,7 +116,14 @@ router.post('/bulk', requirePerm('players.manage'), (req, res) => {
   if (rows.length > 500) throw new HttpError(400, 'Upload at most 500 rows at a time');
   const results = rows.map((row, i) => {
     try {
-      return { row: i + 1, ok: true, ...tx(() => createStudent(row, req.user)) };
+      return {
+        row: i + 1,
+        ok: true,
+        ...tx(() => {
+          assertWithinLimit('players');
+          return createStudent(row, req.user);
+        }),
+      };
     } catch (err) {
       return { row: i + 1, ok: false, error: err.message };
     }

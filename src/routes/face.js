@@ -9,9 +9,10 @@ import { HttpError, fmtDate } from '../util.js';
 import { averageTemplate, decide, encryptTemplate, isEmbedding, samplesConsistent } from '../face/core.js';
 import { assignFaces, bestMatch, loadCandidates, logScan, sessionBranch, studentName, touchTemplate } from '../face/match.js';
 import { requirePerm } from '../permissions.js';
+import { requireFeature } from '../tenants.js';
 
 const router = Router();
-const ADMINS = ['admin', 'super_admin'];
+const ADMINS = ['admin'];
 
 export const CONSENT_VERSION = 'bio-v1';
 export const CONSENT_TEXT = [
@@ -102,7 +103,7 @@ router.post('/consent/:studentId', requireRole('parent'), (req, res) => {
 
 /* ---------- enrollment (FR-L01, L03–L05) ---------- */
 
-router.post('/enroll/:studentId', requireRole('coach', 'admin', 'super_admin'), requirePerm('face.enrol'), (req, res) => {
+router.post('/enroll/:studentId', requireRole('coach', 'admin'), requirePerm('face.enrol'), (req, res) => {
   const student = assertCanEnroll(req.user, req.params.studentId);
   if (!getConfig().face.enabled) throw new HttpError(400, 'Face attendance is turned off');
   const state = enrollmentStatus(student.id);
@@ -130,7 +131,7 @@ router.post('/enroll/:studentId', requireRole('coach', 'admin', 'super_admin'), 
   res.json({ ok: true, ...enrollmentStatus(student.id) });
 });
 
-router.delete('/enroll/:studentId', requireRole('admin', 'super_admin'), requirePerm('face.delete'), (req, res) => {
+router.delete('/enroll/:studentId', requireRole('admin'), requirePerm('face.delete'), (req, res) => {
   const id = Number(req.params.studentId);
   if (!deleteTemplate(id, req.user.id, 'manual', req.ip)) throw new HttpError(404, 'No template on file');
   res.json({ ok: true, ...enrollmentStatus(id) });
@@ -190,7 +191,7 @@ const MODES = ['in', 'out'];
 
 export function attachFaceRoutes(sessionsRouter) {
   /** One face (FR-L08). mode 'out' records a check-out (FR-L15). */
-  sessionsRouter.post('/:id/face-scan', requireRole('coach', 'admin', 'super_admin'), requirePerm('sessions.record'), (req, res) => {
+  sessionsRouter.post('/:id/face-scan', requireFeature('face'), requireRole('coach', 'admin'), requirePerm('sessions.record'), (req, res) => {
     const cfg = getConfig().face;
     if (!cfg.enabled) throw new HttpError(400, 'Face attendance is turned off');
     const { embedding, liveness, modelVersion, mode = 'in', capturedAt } = req.body ?? {};
@@ -226,7 +227,7 @@ export function attachFaceRoutes(sessionsRouter) {
    * Group scan (FR-L09): every face in one frame. Confident matches are marked as 'group_face';
    * borderline ones come back for the coach to confirm one by one.
    */
-  sessionsRouter.post('/:id/face-scan-group', requireRole('coach', 'admin', 'super_admin'), requirePerm('sessions.record'), (req, res) => {
+  sessionsRouter.post('/:id/face-scan-group', requireFeature('face'), requireRole('coach', 'admin'), requirePerm('sessions.record'), (req, res) => {
     const cfg = getConfig().face;
     if (!cfg.enabled) throw new HttpError(400, 'Face attendance is turned off');
     const { faces, modelVersion, mode = 'in', capturedAt } = req.body ?? {};
@@ -265,7 +266,7 @@ export function attachFaceRoutes(sessionsRouter) {
   });
 
   /** Coach confirms or rejects a borderline match, or accepts a guest from another batch. */
-  sessionsRouter.post('/:id/face-confirm', requireRole('coach', 'admin', 'super_admin'), requirePerm('sessions.record'), (req, res) => {
+  sessionsRouter.post('/:id/face-confirm', requireFeature('face'), requireRole('coach', 'admin'), requirePerm('sessions.record'), (req, res) => {
     const { studentId, accept, similarity, guest, mode = 'in', group, capturedAt } = req.body ?? {};
     const { session, at } = loadSession(req.user, req.params.id, capturedAt);
     const deviceId = touchDevice(req.body?.deviceId, req.user);
@@ -293,7 +294,7 @@ export function attachFaceRoutes(sessionsRouter) {
   });
 
   /** Manual check-out from the roster (FR-L15). */
-  sessionsRouter.post('/:id/checkout', requireRole('coach', 'admin', 'super_admin'), requirePerm('sessions.record'), (req, res) => {
+  sessionsRouter.post('/:id/checkout', requireRole('coach', 'admin'), requirePerm('sessions.record'), (req, res) => {
     const { session } = loadSession(req.user, req.params.id);
     const ids = (Array.isArray(req.body?.studentIds) ? req.body.studentIds : [req.body?.studentId]).map(Number).filter(Boolean);
     if (!ids.length) throw new HttpError(400, 'studentIds is required');

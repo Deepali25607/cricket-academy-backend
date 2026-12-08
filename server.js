@@ -2,10 +2,14 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
-import { db } from './src/db.js';
-import { requireAuth, requireMfaSetup } from './src/auth.js';
+import { requireAuth, academyGate, requirePlatformAdmin } from './src/auth.js';
+import { requireFeature } from './src/tenants.js';
+import { pdb } from './src/platform/store.js';
+import { ensureDefaultPlans, ensurePlatformAdmin, migrateLegacy } from './src/platform/bootstrap.js';
+import { seedPlatformDemo } from './src/platform/demo.js';
+import platformRoutes from './src/routes/platform.js';
 import { HttpError } from './src/util.js';
-import { seed, DEMO_PASSWORD } from './src/seed.js';
+import { DEMO_PASSWORD } from './src/seed.js';
 import authRoutes from './src/routes/auth.js';
 import studentRoutes from './src/routes/students.js';
 import academyRoutes from './src/routes/academy.js';
@@ -30,11 +34,13 @@ import { startJobs } from './src/jobs.js';
 const PORT = Number(process.env.PORT) || 5000;
 const ORIGINS = (process.env.CORS_ORIGIN || 'http://localhost:5173,http://localhost:5174').split(',');
 
-// First run: populate demo data so every dashboard has something to show.
-if (!db.prepare('SELECT 1 FROM users LIMIT 1').get()) {
-  console.log('Empty database – loading demo data…');
-  seed();
+// First run of the multi-academy platform: upgrade an existing academy, or load the demo platform.
+if (!pdb.prepare('SELECT 1 FROM organizations').get() && !migrateLegacy()) {
+  console.log('No academies yet – loading the demo platform…');
+  seedPlatformDemo();
 }
+ensureDefaultPlans();
+ensurePlatformAdmin();
 
 const app = express();
 app.disable('x-powered-by');
@@ -48,16 +54,20 @@ app.use('/api/videos', videoRouter);
 // Kiosk tablets authenticate with their own pairing token, not a user session (FR-L10).
 app.use('/api/kiosk', kioskPublic);
 
-app.use('/api', requireAuth, requireMfaSetup);
+// The software owner's console.
+app.use('/api/platform', requireAuth, requirePlatformAdmin, platformRoutes);
+
+// Everything below runs inside the signed-in user's academy.
+app.use('/api', requireAuth, academyGate);
 app.use('/api/students', studentRoutes);
-app.use('/api/face', faceRoutes);
+app.use('/api/face', requireFeature('face'), faceRoutes);
 app.use('/api/leave', leaveRoutes);
 app.use('/api/announcements', announcementRoutes);
 app.use('/api/branches', branchRoutes);
-app.use('/api/kiosks', kioskAdmin);
+app.use('/api/kiosks', requireFeature('kiosk'), kioskAdmin);
 app.use('/api/edit-requests', editRequestRoutes);
-app.use('/api/moderation', moderationRoutes);
-app.use('/api/messages', messageRoutes);
+app.use('/api/moderation', requireFeature('moderation'), moderationRoutes);
+app.use('/api/messages', requireFeature('messaging'), messageRoutes);
 app.use('/api/backups', backupRoutes);
 app.use('/api/roles', roleRoutes);
 app.use('/api', reportRoutes);
@@ -85,5 +95,5 @@ if (process.env.DISABLE_JOBS !== '1') startJobs();
 
 app.listen(PORT, () => {
   console.log(`🏏 Cricket Academy API on http://localhost:${PORT}`);
-  console.log(`   Demo logins (password ${DEMO_PASSWORD}): student@ parent@ coach@ admin@ manager@ superadmin@ academy.test`);
+  console.log(`   Demo (password ${DEMO_PASSWORD}): platform owner superadmin@academy.test · academy logins student@ parent@ coach@ admin@ manager@ academy.test`);
 });

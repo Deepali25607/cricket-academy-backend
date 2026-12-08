@@ -3,6 +3,9 @@ import { db } from './db.js';
 import { HttpError } from './util.js';
 import { getConfig } from './config.js';
 import { permissionsFor } from './permissions.js';
+import { getTenant, inTenant } from './tenants.js';
+import { singleDatabaseMode } from './db.js';
+import { pdb } from './platform/store.js';
 
 const TOKEN_TTL_SECONDS = 8 * 60 * 60; // session timeout (FR-A07)
 
@@ -95,24 +98,74 @@ export function loadUser(id) {
   return user;
 }
 
-export const MFA_ROLES = ['admin', 'super_admin'];
+export const MFA_ROLES = ['admin'];
 
 /** True when the academy requires two-step sign-in for this user but they have not set it up. */
 export const mfaSetupRequired = (user) => MFA_ROLES.includes(user.role) && !user.mfaEnabled && getConfig().auth.requireAdminMfa;
 
+/** The software owner's account (platform database). Shaped like a user so shared code can read it. */
+export function loadPlatformAdmin(id) {
+  const a = pdb.prepare('SELECT id, name, email, status, last_login FROM platform_admins WHERE id = ?').get(id);
+  return a && { ...a, role: 'super_admin', platform: true, permissions: [] };
+}
+
+/**
+ * Session check. Academy tokens carry the academy id (`o`): the rest of the request then runs
+ * against that academy's database. Platform owner tokens carry `pa` instead.
+ */
 export function requireAuth(req, _res, next) {
   const header = req.get('authorization') || '';
   const payload = header.startsWith('Bearer ') && verifyToken(header.slice(7));
+  const denied = () => next(new HttpError(401, 'Please sign in to continue'));
   // Tokens with a purpose (e.g. a half-finished two-step sign-in) are not session tokens.
-  const user = payload && !payload.p && loadUser(payload.uid);
-  if (!user || user.status !== 'active') return next(new HttpError(401, 'Please sign in to continue'));
-  req.user = user;
-  next();
+  if (!payload || payload.p) return denied();
+  if (payload.pa) {
+    const admin = loadPlatformAdmin(payload.pa);
+    if (!admin || admin.status !== 'active') return denied();
+    req.user = admin;
+    return next();
+  }
+  let tenant = null;
+  if (payload.o) {
+    tenant = getTenant(payload.o);
+    if (!tenant) return denied();
+  } else if (!singleDatabaseMode()) return denied();
+  req.tenant = tenant;
+  const run = () => {
+    const user = loadUser(payload.uid);
+    if (!user || user.status !== 'active') return denied();
+    req.user = user;
+    next();
+  };
+  return tenant ? inTenant(tenant, run) : run();
 }
 
-/** Blocks admins who must set up two-step sign-in first; mounted after requireAuth on the main API. */
-export function requireMfaSetup(req, _res, next) {
+/**
+ * Mounted after requireAuth on the academy API: platform owner accounts don't use academy
+ * screens, a lapsed or suspended subscription stops the academy, and admins who must set up
+ * two-step sign-in do that first.
+ */
+export function academyGate(req, _res, next) {
+  if (req.user.platform) return next(new HttpError(403, 'Use the platform console to manage academies', 'platform_account'));
+  if (req.tenant) {
+    const a = req.tenant.access();
+    if (!a.usable)
+      return next(
+        new HttpError(
+          402,
+          a.status === 'suspended' ? 'This academy is suspended. Contact the platform support team.' : 'This academy’s subscription has ended. Renew it to continue.',
+          'subscription_inactive'
+        )
+      );
+  }
   if (mfaSetupRequired(req.user)) return next(new HttpError(403, 'Set up two-step sign-in to continue', 'mfa_setup_required'));
+  next();
+}
+export const requireMfaSetup = academyGate;
+
+/** Only the software owner. */
+export function requirePlatformAdmin(req, _res, next) {
+  if (!req.user?.platform) return next(new HttpError(403, 'Only the platform owner can do this'));
   next();
 }
 
@@ -121,4 +174,4 @@ export const requireRole =
   (req, _res, next) =>
     roles.includes(req.user.role) ? next() : next(new HttpError(403, 'You do not have access to this'));
 
-export const STAFF = ['admin', 'manager', 'super_admin'];
+export const STAFF = ['admin', 'manager'];

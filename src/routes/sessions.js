@@ -10,11 +10,11 @@ import { getConfig } from '../config.js';
 import { disciplineScore } from '../scoring/formulas.js';
 import { DISCIPLINES } from '../scoring/engine.js';
 import { HttpError, today, addDays, round1, parseJson } from '../util.js';
-import { requirePerm, can } from '../permissions.js';
+import { can } from '../permissions.js';
 
 const router = Router();
 const ATTENDANCE_STATUSES = ['present', 'late', 'absent', 'excused', 'leave'];
-const ADMINS = ['admin', 'super_admin'];
+const ADMINS = ['admin'];
 const FACE_METHODS = ['face', 'face_guest', 'group_face', 'kiosk'];
 
 const getSession = (id) =>
@@ -67,7 +67,7 @@ router.get('/', (req, res) => {
   res.json({ sessions });
 });
 
-router.post('/', requireRole('coach', 'admin', 'super_admin'), (req, res) => {
+router.post('/', requireRole('coach', 'admin'), (req, res) => {
   const { batchId, date, start_time, end_time, venue, disciplines } = req.body ?? {};
   const batch = db.prepare('SELECT * FROM batches WHERE id = ?').get(Number(batchId));
   if (!batch) throw new HttpError(400, 'Choose a batch');
@@ -163,7 +163,7 @@ router.get('/:id', (req, res) => {
 
 /* ---------- Manual attendance (FR-L19 – FR-L22, FR-L24, FR-L25) ---------- */
 
-router.put('/:id/attendance', requireRole('coach', 'admin', 'super_admin'), (req, res) => {
+router.put('/:id/attendance', requireRole('coach', 'admin'), (req, res) => {
   const session = loadSessionFor(req.user, req.params.id);
   assertCanWrite(req.user, session);
   const records = Array.isArray(req.body?.records) ? req.body.records : [];
@@ -216,7 +216,7 @@ router.put('/:id/attendance', requireRole('coach', 'admin', 'super_admin'), (req
 
 /* ---------- Batch-mode evaluation (FR-C10, FR-D03 – FR-D08) ---------- */
 
-router.post('/:id/evaluations', requireRole('coach', 'admin', 'super_admin'), (req, res) => {
+router.post('/:id/evaluations', requireRole('coach', 'admin'), (req, res) => {
   const session = loadSessionFor(req.user, req.params.id);
   assertCanWrite(req.user, session);
   const { discipline, assessmentType = 'daily', entries } = req.body ?? {};

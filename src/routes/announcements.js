@@ -1,6 +1,5 @@
 import { Router } from 'express';
 import { db, nowIso, audit } from '../db.js';
-import { requireRole } from '../auth.js';
 import { notify } from '../notify.js';
 import { HttpError } from '../util.js';
 import { requirePerm } from '../permissions.js';

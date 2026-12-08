@@ -1,4 +1,5 @@
-import { db, nowIso } from './db.js';
+import { db, nowIso, currentTenant, singleDatabaseMode } from './db.js';
+import { activeTenants, inTenant } from './tenants.js';
 import { getConfig } from './config.js';
 import { notify } from './notify.js';
 import { coachBatchIds, parentUserIds } from './access.js';
@@ -141,13 +142,43 @@ export function dailyBackup(now = new Date()) {
   });
 }
 
-export function runJobs(now = new Date()) {
-  for (const job of [dailyBackup, faceRetention, monthlyReportCards, evaluationReminders, weeklyAttendanceAlerts]) {
+/** Tell the academy's full Admins before the subscription ends, and when it has lapsed. */
+export function subscriptionReminders() {
+  const t = currentTenant();
+  if (!t) return;
+  const a = t.access();
+  const remind = (key, message) =>
+    once('subscription', key, () => {
+      const admins = db.prepare("SELECT id FROM users WHERE role = 'admin' AND custom_role_id IS NULL AND status = 'active'").all().map((r) => r.id);
+      notify(admins, 'subscription', message);
+    });
+  if (['trial', 'active', 'cancelled'].includes(a.status) && [7, 3, 1].includes(a.daysLeft)) {
+    const what = a.status === 'trial' ? 'free trial' : `${a.plan.name} plan`;
+    remind(`${a.periodEnd}:${a.daysLeft}`, `Your ${what} ends in ${a.daysLeft} day${a.daysLeft === 1 ? '' : 's'} (${a.periodEnd}). Contact the platform team to renew.`);
+  }
+  if (a.status === 'grace') remind(`${a.periodEnd}:grace`, `Your subscription ended on ${a.periodEnd}. The academy keeps working until ${a.graceEndsOn}; renew before then.`);
+}
+
+const JOBS = [dailyBackup, faceRetention, monthlyReportCards, evaluationReminders, weeklyAttendanceAlerts, subscriptionReminders];
+
+function runAll(now) {
+  for (const job of JOBS) {
     try {
       job(now);
     } catch (err) {
-      console.error(`[jobs] ${job.name} crashed`, err);
+      console.error(`[jobs] ${job.name} crashed${currentTenant() ? ` for ${currentTenant().slug}` : ''}`, err);
     }
+  }
+}
+
+/** Every academy runs its own jobs against its own data. */
+export function runJobs(now = new Date()) {
+  const tenants = activeTenants();
+  if (!tenants.length && singleDatabaseMode()) return runAll(now);
+  for (const t of tenants) {
+    // A suspended or lapsed academy gets reminders only.
+    if (!t.access().usable) inTenant(t, () => subscriptionReminders(now));
+    else inTenant(t, () => runAll(now));
   }
 }
 

@@ -1,4 +1,4 @@
-import { db, nowIso } from './db.js';
+import { db, nowIso, migration, addColumn, currentTenant } from './db.js';
 import { HttpError } from './util.js';
 
 /**
@@ -7,9 +7,12 @@ import { HttpError } from './util.js';
  * Every account keeps one of the six base roles, which decides *whose data* it can see
  * (parents → own children, coaches → own batches, …). Permissions decide *what it may do*.
  * Each permission has a ceiling — the base roles that may ever hold it — so a mis-click can't
- * give a parent the power to delete videos. The Super Admin edits what each built-in role gets
- * and can create custom roles (a named variant of a base role). The Super Admin always has
- * every permission, so nobody can be locked out of Settings.
+ * give a parent the power to delete videos. An academy Admin (the built-in Admin role) always
+ * has every permission, so nobody can be locked out of Settings; they edit what the other
+ * built-in roles get and create custom roles (a named variant of a base role).
+ *
+ * The academy's subscription plan comes first: a permission that belongs to a feature outside
+ * the plan (e.g. messaging on Basic) is held by nobody in that academy.
  */
 
 // [key, group, label, description, ceiling (base roles allowed), default (base roles that have it out of the box)]
@@ -34,7 +37,37 @@ const DEFS = [
   ['reports.export', 'Insights', 'Export reports', 'Download reports as Excel or PDF', ['coach', 'admin', 'manager'], ['coach', 'admin', 'manager']],
   ['audit.view', 'Insights', 'View audit log', 'Who changed what, when', ['admin', 'manager'], ['admin', 'manager']],
   ['settings.view', 'Insights', 'View settings', 'Read scoring weights and thresholds', ['admin', 'manager'], ['admin', 'manager']],
+  ['settings.manage', 'Administration', 'Change academy settings', 'Scoring weights, notifications, sign-in rules', ['admin'], ['admin']],
+  ['roles.manage', 'Administration', 'Edit roles & permissions', 'Custom roles, and changing an admin’s role', ['admin'], ['admin']],
+  ['backups.manage', 'Administration', 'Backups & restore', 'Take, download and restore backups', ['admin'], ['admin']],
 ];
+
+/** Plan features (see src/platform/plans.js) and the permissions that need them. */
+export const FEATURE_PERMISSIONS = {
+  messaging: ['messages.use', 'messages.moderate'],
+  video: ['videos.upload'],
+  face: ['face.enrol', 'face.delete'],
+  moderation: ['ratings.moderate'],
+  report_exports: ['reports.export'],
+};
+const NEEDS_FEATURE = new Map(Object.entries(FEATURE_PERMISSIONS).flatMap(([f, keys]) => keys.map((k) => [k, f])));
+
+/** The current academy's plan features, or null when there is no plan (single-academy mode). */
+export function planFeatures() {
+  const t = currentTenant();
+  return t ? t.access().features : null;
+}
+export const hasFeature = (feature) => {
+  const f = planFeatures();
+  return !f || f.includes(feature);
+};
+const withinPlan = (keys) => {
+  const f = planFeatures();
+  return f ? keys.filter((k) => !NEEDS_FEATURE.has(k) || f.includes(NEEDS_FEATURE.get(k))) : keys;
+};
+
+/** The built-in Admin role (not a custom admin-based role): owns the academy, holds everything. */
+export const isFullAdmin = (user) => user.role === 'admin' && !(user.custom_role_id ?? user.customRoleId);
 
 export const PERMISSIONS = DEFS.map(([key, group, label, description, ceiling]) => ({ key, group, label, description, ceiling }));
 const BY_KEY = new Map(PERMISSIONS.map((p) => [p.key, p]));
@@ -46,7 +79,7 @@ export const defaultPermissions = (base) => DEFS.filter((d) => d[5].includes(bas
 /** Keep only permissions the base role may hold. */
 export const clampPermissions = (base, keys) => [...new Set(keys)].filter((k) => BY_KEY.get(k)?.ceiling.includes(base));
 
-db.exec(`
+migration(() => db.exec(`
 CREATE TABLE IF NOT EXISTS roles (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -57,11 +90,8 @@ CREATE TABLE IF NOT EXISTS roles (
   created_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_builtin ON roles(base_role) WHERE builtin = 1;
-`);
-{
-  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-  if (!cols.includes('custom_role_id')) db.exec('ALTER TABLE users ADD COLUMN custom_role_id INTEGER REFERENCES roles(id)');
-}
+`));
+migration(() => addColumn('users', 'custom_role_id', 'INTEGER REFERENCES roles(id)'));
 
 /** Built-in role rows exist once each; newly added permissions get their defaults. */
 export function ensureBuiltinRoles() {
@@ -86,20 +116,20 @@ export function ensureBuiltinRoles() {
     }
   }
 }
-ensureBuiltinRoles();
+migration(() => ensureBuiltinRoles());
 
 const granted = (row) => (row ? JSON.parse(row.permissions).granted ?? [] : []);
 
 /** Effective permission keys for a user record { role, custom_role_id }. */
 export function permissionsFor(user) {
-  if (user.role === 'super_admin') return PERMISSIONS.map((p) => p.key);
+  if (isFullAdmin(user) || user.role === 'super_admin') return withinPlan(PERMISSIONS.map((p) => p.key));
   const row = user.custom_role_id
     ? db.prepare('SELECT * FROM roles WHERE id = ? AND base_role = ?').get(user.custom_role_id, user.role)
     : db.prepare('SELECT * FROM roles WHERE builtin = 1 AND base_role = ?').get(user.role);
-  return clampPermissions(user.role, granted(row ?? db.prepare('SELECT * FROM roles WHERE builtin = 1 AND base_role = ?').get(user.role)));
+  return withinPlan(clampPermissions(user.role, granted(row ?? db.prepare('SELECT * FROM roles WHERE builtin = 1 AND base_role = ?').get(user.role))));
 }
 
-export const can = (user, key) => user.role === 'super_admin' || (user.permissions ?? []).includes(key);
+export const can = (user, key) => (user.permissions ?? []).includes(key);
 
 export const requirePerm =
   (...keys) =>
@@ -119,7 +149,9 @@ export function listRoles() {
       base_role: r.base_role,
       builtin: Boolean(r.builtin),
       description: r.description,
-      permissions: clampPermissions(r.base_role, granted(r)),
+      // The built-in Admin always has everything its plan allows.
+      permissions: r.builtin && r.base_role === 'admin' ? withinPlan(PERMISSIONS.map((p) => p.key)) : clampPermissions(r.base_role, granted(r)),
+      fixed: Boolean(r.builtin && r.base_role === 'admin'),
       users: r.builtin ? counts.get(`${r.base_role}:`) ?? 0 : [...counts.entries()].filter(([k]) => k === `${r.base_role}:${r.id}`).reduce((a, [, n]) => a + n, 0),
     }));
 }

@@ -1,4 +1,4 @@
-import { db } from '../db.js';
+import { lazyStatements } from '../db.js';
 import { getConfig } from '../config.js';
 import { addDays, today, round1 } from '../util.js';
 import { weightedAverage, overallScore, consistencyScore, roleWeights } from './formulas.js';
@@ -6,27 +6,20 @@ import { weightedAverage, overallScore, consistencyScore, roleWeights } from './
 export const DISCIPLINES = ['batting', 'bowling', 'fielding'];
 export const CATEGORIES = [...DISCIPLINES, 'discipline'];
 
-const q = {
-  student: db.prepare('SELECT id, playing_role, age_group, batch_id FROM students WHERE id = ?'),
-  evals: db.prepare(
-    `SELECT e.session_id, e.discipline, e.score, e.assessment_type, e.attitude
+// Prepared once per academy database.
+const q = lazyStatements({
+  student: 'SELECT id, playing_role, age_group, batch_id FROM students WHERE id = ?',
+  evals: `SELECT e.session_id, e.discipline, e.score, e.assessment_type, e.attitude
      FROM evaluations e JOIN sessions s ON s.id = e.session_id
-     WHERE e.student_id = ? AND s.date BETWEEN ? AND ?`
-  ),
-  attendance: db.prepare(
-    `SELECT a.status FROM attendance a JOIN sessions s ON s.id = a.session_id
-     WHERE a.student_id = ? AND s.date BETWEEN ? AND ?`
-  ),
-  drills: db.prepare(
-    `SELECT status FROM drill_assignments
-     WHERE student_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ?`
-  ),
-  roster: db.prepare(
-    `SELECT st.id, u.name, st.age_group, st.playing_role, st.batch_id, b.name AS batch_name, b.skill_level
+     WHERE e.student_id = ? AND s.date BETWEEN ? AND ?`,
+  attendance: `SELECT a.status FROM attendance a JOIN sessions s ON s.id = a.session_id
+     WHERE a.student_id = ? AND s.date BETWEEN ? AND ?`,
+  drills: `SELECT status FROM drill_assignments
+     WHERE student_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ?`,
+  roster: `SELECT st.id, u.name, st.age_group, st.playing_role, st.batch_id, b.name AS batch_name, b.skill_level
      FROM students st JOIN users u ON u.id = st.user_id LEFT JOIN batches b ON b.id = st.batch_id
-     WHERE u.status = 'active' ORDER BY u.name`
-  ),
-};
+     WHERE u.status = 'active' ORDER BY u.name`,
+});
 
 /** Excused and Leave sessions are excluded from the denominator (§8.6 addition). */
 export function attendanceStats(rows) {

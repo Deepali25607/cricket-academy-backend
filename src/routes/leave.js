@@ -63,7 +63,7 @@ router.post('/', requireRole('parent'), (req, res) => {
   res.status(201).json({ id });
 });
 
-router.post('/:id/decision', requireRole('coach', 'admin', 'super_admin'), requirePerm('leave.approve'), (req, res) => {
+router.post('/:id/decision', requireRole('coach', 'admin'), requirePerm('leave.approve'), (req, res) => {
   const row = db.prepare(`${withNames} WHERE lr.id = ?`).get(Number(req.params.id));
   if (!row) throw new HttpError(404, 'Request not found');
   if (req.user.role === 'coach' && !coachBatchIds(req.user.coachId).includes(row.batch_id)) throw new HttpError(404, 'Request not found');

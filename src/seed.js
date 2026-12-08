@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { db, tx } from './db.js';
+import { db, tx, nowIso } from './db.js';
+import { getConfig, saveConfig } from './config.js';
 import { hashPassword } from './auth.js';
 import { disciplineScore } from './scoring/formulas.js';
 import { today, addDays, ageGroupFor, previousMonth } from './util.js';
@@ -8,10 +9,9 @@ import { buildReportCard } from './reports/reportCard.js';
 import { ensureBuiltinRoles, PERMISSIONS } from './permissions.js';
 
 export const DEMO_PASSWORD = 'Cricket@123';
-export const DEMO_KIOSK_TOKEN = 'ck_demo-central-gate';
+export const DEMO_KIOSK_TOKEN = 'ck_cover-drive.demo-central-gate';
 // Demo mobile numbers for "sign in with a code" (FR-A02). Codes are shown on screen outside production.
 export const DEMO_MOBILES = {
-  'superadmin@academy.test': '9800000001',
   'admin@academy.test': '9800000002',
   'manager@academy.test': '9800000003',
   'coach@academy.test': '9800000004',
@@ -19,6 +19,9 @@ export const DEMO_MOBILES = {
   'student@academy.test': '9800000006',
   'lakeside.manager@academy.test': '9800000007',
 };
+
+// Child tables first.
+const WIPE_ORDER = ['message_reads', 'messages', 'message_threads', 'evaluation_reviews', 'otp_codes', 'edit_requests', 'video_annotations', 'kiosks', 'report_cards', 'notification_deliveries', 'announcements', 'face_scan_log', 'devices', 'face_templates', 'biometric_consents', 'leave_requests', 'job_runs', 'audit_log', 'notifications', 'videos', 'drill_assignments', 'evaluation_ratings', 'evaluations', 'attendance', 'sessions', 'parent_students', 'students', 'batch_coaches', 'coaches', 'batches', 'branches', 'template_params', 'templates', 'drills', 'tags', 'oauth_links', 'config', 'users', 'roles'];
 
 /* Deterministic PRNG so the demo data is the same on every reseed. */
 function mulberry32(seed) {
@@ -117,6 +120,85 @@ const STUDENTS = [
 
 const DISCIPLINE_ROTATION = [['batting', 'fielding'], ['bowling', 'fielding'], ['batting', 'bowling']];
 
+/** Evaluation checklists, tags and the drill library every academy starts with. */
+export function seedLibrary() {
+  // Templates & tags
+  const paramIds = {};
+  for (const [discipline, params] of Object.entries(TEMPLATES)) {
+    const tid = db.prepare('INSERT INTO templates (discipline, name, rating_max) VALUES (?, ?, 5)').run(discipline, `${discipline[0].toUpperCase()}${discipline.slice(1)} – Standard`).lastInsertRowid;
+    paramIds[discipline] = params.map(([name, weight], i) => ({
+      id: Number(db.prepare('INSERT INTO template_params (template_id, name, weight, rubric, sort) VALUES (?,?,?,?,?)').run(tid, name, weight, RUBRIC, i).lastInsertRowid),
+      name,
+      weight,
+    }));
+    for (const [name] of params) {
+      db.prepare('INSERT INTO tags (kind, label, discipline) VALUES (?,?,?)').run('strength', name, discipline);
+      db.prepare('INSERT INTO tags (kind, label, discipline) VALUES (?,?,?)').run('weakness', name, discipline);
+    }
+  }
+  for (const label of ['Great attitude', 'Coachable', 'Leads by example', 'Competitive'])
+    db.prepare('INSERT INTO tags (kind, label) VALUES (?, ?)').run('strength', label);
+  for (const label of ['Loses focus', 'Late to warm-up', 'Needs fitness work'])
+    db.prepare('INSERT INTO tags (kind, label) VALUES (?, ?)').run('weakness', label);
+
+  const drillIds = DRILLS.map(([name, discipline, description, difficulty]) => ({
+    id: Number(db.prepare('INSERT INTO drills (name, discipline, description, difficulty) VALUES (?,?,?,?)').run(name, discipline, description, difficulty).lastInsertRowid),
+    discipline,
+  }));
+  return { paramIds, drillIds };
+}
+
+/**
+ * A new, empty academy: its name, the standard library, one branch and the first full Admin.
+ * Runs inside the academy's database. Returns the Admin's id.
+ */
+export function seedAcademy({ academyName, admin, password }) {
+  return tx(() => {
+    saveConfig({ ...getConfig(), academyName });
+    if (!db.prepare('SELECT 1 FROM templates').get()) seedLibrary();
+    if (!db.prepare('SELECT 1 FROM branches').get()) db.prepare('INSERT INTO branches (name, address, created_at) VALUES (?,?,?)').run('Main ground', null, nowIso());
+    ensureBuiltinRoles();
+    return Number(
+      db
+        .prepare("INSERT INTO users (name, email, mobile, password_hash, role, created_at) VALUES (?,?,?,?,'admin',?)")
+        .run(admin.name.trim(), admin.email.trim(), admin.mobile || null, hashPassword(password), nowIso()).lastInsertRowid
+    );
+  });
+}
+
+/** Wipe an academy database (demo reseeding only). */
+export function wipeAcademy() {
+  tx(() => {
+    db.exec('UPDATE users SET branch_id = NULL, custom_role_id = NULL');
+    for (const t of WIPE_ORDER) db.exec(`DELETE FROM ${t}`);
+  });
+}
+
+/** A small demo academy: Admin, a coach, one batch and a handful of players. */
+export function seedSmallAcademy({ academyName, adminName, adminEmail, coachName, coachEmail, batch, players }) {
+  wipeAcademy();
+  seedAcademy({ academyName, admin: { name: adminName, email: adminEmail }, password: DEMO_PASSWORD });
+  tx(() => {
+    const pw = hashPassword(DEMO_PASSWORD);
+    const created = nowIso();
+    const branchId = db.prepare('SELECT id FROM branches').get().id;
+    const batchId = Number(
+      db.prepare('INSERT INTO batches (name, age_group, skill_level, venue, schedule_days, start_time, end_time, branch_id) VALUES (?,?,?,?,?,?,?,?)')
+        .run(batch, 'U-14', 'intermediate', 'Main ground', 'Mon, Wed, Fri', '16:30', '18:30', branchId).lastInsertRowid
+    );
+    const cu = Number(db.prepare("INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?,?,?,'coach',?)").run(coachName, coachEmail, pw, created).lastInsertRowid);
+    const cid = Number(db.prepare('INSERT INTO coaches (user_id, specialization, experience_years) VALUES (?,?,?)').run(cu, 'batting', 6).lastInsertRowid);
+    db.prepare('INSERT INTO batch_coaches (batch_id, coach_id) VALUES (?,?)').run(batchId, cid);
+    const roles = ['batsman', 'bowler', 'all-rounder', 'wicket-keeper'];
+    players.forEach((name, i) => {
+      const slug = name.toLowerCase().replace(/[^a-z]+/g, '.');
+      const uid = Number(db.prepare("INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?,?,?,'student',?)").run(name, `${slug}@${adminEmail.split('@')[1]}`, pw, created).lastInsertRowid);
+      const dob = `${new Date().getFullYear() - 13}-0${(i % 9) + 1}-1${i % 9}`;
+      db.prepare('INSERT INTO students (user_id, dob, age_group, playing_role, joining_date, batch_id) VALUES (?,?,?,?,?,?)').run(uid, dob, ageGroupFor(dob), roles[i % 4], today(), batchId);
+    });
+  });
+}
+
 export function seed() {
   const rand = mulberry32(20261207);
   const pick = (arr) => arr[Math.floor(rand() * arr.length)];
@@ -125,42 +207,17 @@ export function seed() {
 
   tx(() => {
     db.exec('UPDATE users SET branch_id = NULL, custom_role_id = NULL'); // managers point at branches, which are wiped before users
-    for (const t of ['message_reads', 'messages', 'message_threads', 'evaluation_reviews', 'otp_codes', 'edit_requests', 'video_annotations', 'kiosks', 'report_cards', 'notification_deliveries', 'announcements', 'face_scan_log', 'devices', 'face_templates', 'biometric_consents', 'leave_requests', 'job_runs', 'audit_log', 'notifications', 'videos', 'drill_assignments', 'evaluation_ratings', 'evaluations', 'attendance', 'sessions', 'parent_students', 'students', 'batch_coaches', 'coaches', 'batches', 'branches', 'template_params', 'templates', 'drills', 'tags', 'config', 'users', 'roles']) {
-      db.exec(`DELETE FROM ${t}`);
-    }
+    for (const t of WIPE_ORDER) db.exec(`DELETE FROM ${t}`);
 
     const pw = hashPassword(DEMO_PASSWORD);
     const created = iso(addDays(now, -120), '09:00');
     const addUser = (name, email, role, mobile = null) =>
       Number(db.prepare('INSERT INTO users (name, email, mobile, password_hash, role, created_at) VALUES (?,?,?,?,?,?)').run(name, email, mobile, pw, role, created).lastInsertRowid);
 
-    addUser('Vikram Desai', 'superadmin@academy.test', 'super_admin');
     addUser('Pooja Menon', 'admin@academy.test', 'admin');
     addUser('Nikhil Bhatia', 'manager@academy.test', 'manager');
 
-    // Templates & tags
-    const paramIds = {};
-    for (const [discipline, params] of Object.entries(TEMPLATES)) {
-      const tid = db.prepare('INSERT INTO templates (discipline, name, rating_max) VALUES (?, ?, 5)').run(discipline, `${discipline[0].toUpperCase()}${discipline.slice(1)} – Standard`).lastInsertRowid;
-      paramIds[discipline] = params.map(([name, weight], i) => ({
-        id: Number(db.prepare('INSERT INTO template_params (template_id, name, weight, rubric, sort) VALUES (?,?,?,?,?)').run(tid, name, weight, RUBRIC, i).lastInsertRowid),
-        name,
-        weight,
-      }));
-      for (const [name] of params) {
-        db.prepare('INSERT INTO tags (kind, label, discipline) VALUES (?,?,?)').run('strength', name, discipline);
-        db.prepare('INSERT INTO tags (kind, label, discipline) VALUES (?,?,?)').run('weakness', name, discipline);
-      }
-    }
-    for (const label of ['Great attitude', 'Coachable', 'Leads by example', 'Competitive'])
-      db.prepare('INSERT INTO tags (kind, label) VALUES (?, ?)').run('strength', label);
-    for (const label of ['Loses focus', 'Late to warm-up', 'Needs fitness work'])
-      db.prepare('INSERT INTO tags (kind, label) VALUES (?, ?)').run('weakness', label);
-
-    const drillIds = DRILLS.map(([name, discipline, description, difficulty]) => ({
-      id: Number(db.prepare('INSERT INTO drills (name, discipline, description, difficulty) VALUES (?,?,?,?)').run(name, discipline, description, difficulty).lastInsertRowid),
-      discipline,
-    }));
+    const { paramIds, drillIds } = seedLibrary();
 
     // Branches (FR-B07): two centres. U-19 Elite trains at the second ground.
     const branchIds = BRANCHES.map((b) =>
@@ -358,7 +415,7 @@ export function seed() {
     // Parent ↔ coach conversations (FR-G09), including one message held for review.
     const sunita = db.prepare("SELECT id, name FROM users WHERE email = 'parent@academy.test'").get();
     const rahul = coaches[0];
-    const rahulName = COACHES[0].name;
+
     const thread = (studentName, parentId, subject, msgs, status = 'open') => {
       const st = byName(studentName);
       const first = msgs[0];

@@ -1,12 +1,11 @@
 import { Router } from 'express';
 import { db, nowIso, audit } from '../db.js';
-import { requireRole } from '../auth.js';
 import { HttpError } from '../util.js';
 import { requirePerm } from '../permissions.js';
+import { assertWithinLimit } from '../tenants.js';
 
 /** Branches / centres of a multi-location academy (FR-B07, FR-K01). */
 const router = Router();
-const ADMINS = ['admin', 'super_admin'];
 
 export function listBranches() {
   return db
@@ -40,6 +39,7 @@ function validate(body) {
 router.post('/', requirePerm('branches.manage'), (req, res) => {
   const b = validate(req.body);
   if (db.prepare('SELECT 1 FROM branches WHERE name = ?').get(b.name)) throw new HttpError(409, 'A branch with this name exists');
+  if (b.active) assertWithinLimit('branches');
   const id = Number(db.prepare('INSERT INTO branches (name, address, active, created_at) VALUES (?,?,?,?)').run(b.name, b.address, b.active, nowIso()).lastInsertRowid);
   audit(req.user.id, 'branch', id, 'create', null, b, req.ip);
   res.status(201).json({ id });
@@ -51,6 +51,7 @@ router.put('/:id', requirePerm('branches.manage'), (req, res) => {
   if (!before) throw new HttpError(404, 'Branch not found');
   const b = validate(req.body);
   if (db.prepare('SELECT 1 FROM branches WHERE name = ? AND id <> ?').get(b.name, id)) throw new HttpError(409, 'A branch with this name exists');
+  if (b.active && !before.active) assertWithinLimit('branches');
   db.prepare('UPDATE branches SET name = ?, address = ?, active = ? WHERE id = ?').run(b.name, b.address, b.active, id);
   audit(req.user.id, 'branch', id, 'update', before, b, req.ip);
   res.json({ ok: true });

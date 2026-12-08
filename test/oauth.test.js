@@ -117,7 +117,7 @@ test('a signed-in user connects an Apple ID with a private relay email, then sig
   assert.equal((await post('/oauth/apple/link', { idToken: appleTok(n3.nonce), nonceToken: n3.nonceToken }, other.body.token)).status, 409);
 });
 
-test('deactivated accounts and the Settings switch block provider sign-in', async () => {
+test('deactivated accounts and the academy setting block provider sign-in', async () => {
   db.prepare("UPDATE users SET status = 'inactive' WHERE email = 'student@academy.test'").run();
   let n = await nonce();
   let r = await post('/oauth/google', { idToken: idToken({ sub: 'g-st', email: 'student@academy.test', email_verified: true, nonce: n.nonce }), nonceToken: n.nonceToken });
@@ -125,7 +125,8 @@ test('deactivated accounts and the Settings switch block provider sign-in', asyn
   db.prepare("INSERT INTO config (key, value) VALUES ('settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify({ auth: { socialLogin: false } }));
   n = await nonce();
   r = await post('/oauth/google', { idToken: idToken({ sub: 'g-parent', email: 'parent@academy.test', email_verified: true, nonce: n.nonce }), nonceToken: n.nonceToken });
-  assert.equal(r.status, 403);
+  // The academy is skipped, so the account is simply not found.
+  assert.equal(r.status, 401);
   db.prepare("DELETE FROM config WHERE key = 'settings'").run();
 });
 

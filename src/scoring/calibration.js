@@ -102,7 +102,7 @@ export function coachCalibration({ asOf = today(), cfg = getConfig(), batchIds =
     )
     .all(from, asOf, ...(batchIds ?? []));
   const result = calibrate(rows, { flagPoints, minEvaluations });
-  const names = new Map(db.prepare("SELECT id, name FROM users WHERE role IN ('coach','admin','super_admin')").all().map((u) => [u.id, u.name]));
+  const names = new Map(db.prepare("SELECT id, name FROM users WHERE role IN ('coach','admin')").all().map((u) => [u.id, u.name]));
   return {
     from,
     to: asOf,

@@ -1,13 +1,18 @@
 import { Router } from 'express';
 import { db, nowIso, audit } from '../db.js';
 import { getConfig } from '../config.js';
-import { hashPassword, verifyPassword, signToken, verifyToken, loadUser, requireAuth, mfaSetupRequired, MFA_ROLES } from '../auth.js';
+import { hashPassword, verifyPassword, signToken, verifyToken, loadUser, loadPlatformAdmin, requireAuth, mfaSetupRequired, MFA_ROLES } from '../auth.js';
+import { accountScopes, inScope, getTenant } from '../tenants.js';
+import { currentTenant } from '../db.js';
+import { pdb, pnow, paudit, platformSettings } from '../platform/store.js';
+import { FEATURE_KEYS } from '../platform/plans.js';
 import { providers } from '../notify.js';
 import {
   newTotpSecret, verifyTotp, otpauthUri, newRecoveryCodes, sha256, normalizeRecovery, newSmsCode, normalizeMobile, seal, open,
 } from '../mfa.js';
 import { HttpError } from '../util.js';
 import { PROVIDERS, providerOptions, newNonce, verifyIdToken, resolveUser, linkIdentity } from '../oauth.js';
+import { requireFeature, tenantHasFeature } from '../tenants.js';
 
 const MAX_ATTEMPTS = 5;
 const LOCK_MINUTES = 15;
@@ -30,7 +35,32 @@ function sessionPayload(user) {
   }
   u.academyName = getConfig().academyName;
   u.mfaSetupRequired = mfaSetupRequired(u);
+  const t = currentTenant();
+  if (t) {
+    const { storedStatus: _s, ...access } = t.access();
+    u.org = { id: t.id, slug: t.slug, name: t.name };
+    u.subscription = access;
+    u.features = access.features;
+    u.supportEmail = platformSettings().supportEmail;
+  } else {
+    u.features = FEATURE_KEYS;
+  }
   return u;
+}
+
+function platformPayload(id) {
+  const a = loadPlatformAdmin(id);
+  return { ...a, platformName: platformSettings().platformName };
+}
+
+/** Look an account up in every academy. Returns [{ scope, user }]. */
+function findAccounts(lookup) {
+  const out = [];
+  for (const scope of accountScopes()) {
+    const found = inScope(scope, lookup);
+    for (const user of [].concat(found ?? [])) out.push({ scope, user });
+  }
+  return out;
 }
 
 /** Small in-memory limiter per client address, on top of the per-account limits. */
@@ -55,8 +85,9 @@ function recordFailure(user) {
 /** First factor passed: either finish signing in, or ask for the authenticator code. */
 function completeLogin(req, res, user, method) {
   db.prepare('UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?').run(user.id);
+  const o = currentTenant()?.id;
   if (user.mfa_enabled_at) {
-    return res.json({ mfaRequired: true, mfaToken: signToken({ uid: user.id, p: 'mfa', m: method }, MFA_TOKEN_SECONDS) });
+    return res.json({ mfaRequired: true, mfaToken: signToken({ uid: user.id, o, p: 'mfa', m: method }, MFA_TOKEN_SECONDS) });
   }
   finish(req, res, user, method);
 }
@@ -64,45 +95,80 @@ function completeLogin(req, res, user, method) {
 function finish(req, res, user, method) {
   db.prepare('UPDATE users SET last_login = ? WHERE id = ?').run(nowIso(), user.id);
   if (method !== 'password' || MFA_ROLES.includes(user.role)) audit(user.id, 'user', user.id, 'login', null, { method }, req.ip);
-  res.json({ token: signToken({ uid: user.id }), user: sessionPayload(user) });
+  res.json({ token: signToken({ uid: user.id, o: currentTenant()?.id }), user: sessionPayload(user) });
 }
 
 /* ---------- Email + password (FR-A02, FR-A07) ---------- */
 
 router.post('/login', (req, res) => {
-  const { email, password } = req.body ?? {};
+  const { email, password, academy } = req.body ?? {};
   if (!email || !password) throw new HttpError(400, 'Email and password are required');
-
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(String(email).trim());
+  limit(req, 'login', 60, 15 * 60000);
+  const em = String(email).trim();
   const invalid = new HttpError(401, 'Invalid email or password');
-  if (!user || user.status !== 'active') throw invalid;
-  if (isLocked(user)) throw new HttpError(423, `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes.`);
 
-  if (!verifyPassword(String(password), user.password_hash)) {
-    recordFailure(user);
+  // The software owner signs in to the platform console.
+  const owner = pdb.prepare('SELECT * FROM platform_admins WHERE email = ?').get(em);
+  if (owner) return platformLogin(req, res, owner, String(password), invalid);
+
+  // Academy accounts: the same email may exist in more than one academy.
+  let found = findAccounts(() => db.prepare("SELECT * FROM users WHERE email = ? AND status = 'active'").get(em));
+  if (academy) found = found.filter((f) => f.scope?.slug === academy);
+  if (!found.length) throw invalid;
+  const open = found.filter((f) => !isLocked(f.user));
+  if (!open.length) throw new HttpError(423, `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes.`);
+  const matches = open.filter((f) => verifyPassword(String(password), f.user.password_hash));
+  if (matches.length > 1)
+    return res.status(409).json({
+      error: 'This email is used in more than one academy. Choose the academy to sign in to.',
+      code: 'choose_academy',
+      academies: matches.map((m) => ({ slug: m.scope.slug, name: m.scope.name })),
+    });
+  if (!matches.length) {
+    for (const f of open) inScope(f.scope, () => recordFailure(f.user));
     throw invalid;
   }
-  completeLogin(req, res, user, 'password');
+  inScope(matches[0].scope, () => completeLogin(req, res, matches[0].user, 'password'));
 });
+
+function platformLogin(req, res, owner, password, invalid) {
+  if (owner.status !== 'active') throw invalid;
+  if (owner.locked_until && Date.parse(owner.locked_until) > Date.now()) throw new HttpError(423, `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes.`);
+  if (!verifyPassword(password, owner.password_hash)) {
+    const attempts = owner.failed_attempts + 1;
+    const lock = attempts >= MAX_ATTEMPTS ? new Date(Date.now() + LOCK_MINUTES * 60000).toISOString() : null;
+    pdb.prepare('UPDATE platform_admins SET failed_attempts = ?, locked_until = ? WHERE id = ?').run(lock ? 0 : attempts, lock, owner.id);
+    throw invalid;
+  }
+  pdb.prepare('UPDATE platform_admins SET failed_attempts = 0, locked_until = NULL, last_login = ? WHERE id = ?').run(pnow(), owner.id);
+  paudit(owner.id, 'admin', owner.id, 'login', null, { method: 'password' }, req.ip);
+  res.json({ token: signToken({ pa: owner.id }), user: platformPayload(owner.id) });
+}
 
 /* ---------- Mobile number + one-time SMS code (FR-A02) ---------- */
 
 router.post('/otp/request', async (req, res) => {
-  const cfg = getConfig().auth;
-  if (!cfg.otpLogin) throw new HttpError(403, 'Sign-in with a mobile code is turned off');
   limit(req, 'otp-req', 10, 15 * 60000);
   const mobile = normalizeMobile(req.body?.mobile);
   if (!mobile) throw new HttpError(400, 'Enter a 10-digit mobile number');
 
   // The same reply whether or not the number is registered, so numbers can't be probed.
-  const reply = { ok: true, message: 'If this number is registered, a 6-digit code is on its way.', expiresInMinutes: cfg.otpMinutes };
-  const users = db
-    .prepare("SELECT * FROM users WHERE status = 'active' AND mobile IS NOT NULL")
-    .all()
-    .filter((u) => normalizeMobile(u.mobile) === mobile);
-  // A number shared by two accounts (e.g. parent and child) can't tell us who is signing in.
-  if (users.length !== 1) return res.json(reply);
-  const user = users[0];
+  const reply = { ok: true, message: 'If this number is registered, a 6-digit code is on its way.', expiresInMinutes: 5 };
+  const found = findAccounts(() =>
+    db
+      .prepare("SELECT * FROM users WHERE status = 'active' AND mobile IS NOT NULL")
+      .all()
+      .filter((u) => normalizeMobile(u.mobile) === mobile)
+  );
+  // A number shared by two accounts (e.g. parent and child, or two academies) can't tell us who is signing in.
+  if (found.length !== 1) return res.json(reply);
+  return inScope(found[0].scope, () => sendOtp(req, res, found[0].user, reply));
+});
+
+async function sendOtp(req, res, user, reply) {
+  const cfg = getConfig().auth;
+  if (!cfg.otpLogin) throw new HttpError(403, 'Sign-in with a mobile code is turned off for your academy');
+  reply.expiresInMinutes = cfg.otpMinutes;
   if (isLocked(user)) throw new HttpError(423, `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes.`);
 
   const since = new Date(Date.now() - 15 * 60000).toISOString();
@@ -127,7 +193,7 @@ router.post('/otp/request', async (req, res) => {
   // Without an SMS gateway (OQ06) the code is returned outside production so the demo works.
   if (process.env.NODE_ENV !== 'production' && providers.sms.name === 'log') reply.devCode = code;
   res.json(reply);
-});
+}
 
 router.post('/otp/verify', (req, res) => {
   limit(req, 'otp-verify', 20, 15 * 60000);
@@ -136,11 +202,18 @@ router.post('/otp/verify', (req, res) => {
   const invalid = new HttpError(401, 'That code is wrong or has expired');
   if (!mobile || !/^\d{6}$/.test(code)) throw invalid;
 
-  const user = db
-    .prepare("SELECT * FROM users WHERE status = 'active' AND mobile IS NOT NULL")
-    .all()
-    .find((u) => normalizeMobile(u.mobile) === mobile);
-  if (!user) throw invalid;
+  // The account in whichever academy holds a live code for this number.
+  const found = findAccounts(() =>
+    db
+      .prepare("SELECT * FROM users WHERE status = 'active' AND mobile IS NOT NULL")
+      .all()
+      .filter((u) => normalizeMobile(u.mobile) === mobile && db.prepare('SELECT 1 FROM otp_codes WHERE user_id = ? AND used_at IS NULL').get(u.id))
+  );
+  if (found.length !== 1) throw invalid;
+  return inScope(found[0].scope, () => verifyOtp(req, res, found[0].user, code, invalid));
+});
+
+function verifyOtp(req, res, user, code, invalid) {
   if (isLocked(user)) throw new HttpError(423, `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes.`);
 
   const otp = db.prepare('SELECT * FROM otp_codes WHERE user_id = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1').get(user.id);
@@ -153,7 +226,7 @@ router.post('/otp/verify', (req, res) => {
   }
   db.prepare('UPDATE otp_codes SET used_at = ? WHERE id = ?').run(nowIso(), otp.id);
   completeLogin(req, res, user, 'otp');
-});
+}
 
 /* ---------- Google / Apple sign-in ---------- */
 
@@ -180,29 +253,38 @@ router.get('/oauth/nonce', (req, res) => {
 
 router.post('/oauth/:provider', async (req, res) => {
   const provider = providerOf(req);
-  if (!getConfig().auth.socialLogin) throw new HttpError(403, 'Sign-in with Google or Apple is turned off');
   limit(req, 'oauth', 20, 15 * 60000);
   const identity = await identityFrom(req, provider);
-  const user = resolveUser(provider, identity);
   const label = PROVIDERS[provider].label;
-  if (!user || user.status !== 'active')
+  // Only academies whose plan and settings allow it.
+  const found = findAccounts(() => {
+    if (!tenantHasFeature('social_login') || !getConfig().auth.socialLogin) return null;
+    const u = resolveUser(provider, identity);
+    return u && u.status === 'active' ? u : null;
+  });
+  if (!found.length)
     throw new HttpError(
       401,
       `No active academy account uses this ${label} account. Sign in with your email or mobile, then connect ${label} under Account & security.`
     );
-  if (isLocked(user)) throw new HttpError(423, `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes.`);
-  if (linkIdentity(provider, identity, user.id)) audit(user.id, 'user', user.id, 'oauth_link', null, { provider, via: 'email match' }, req.ip);
-  db.prepare('UPDATE oauth_links SET last_used_at = ? WHERE provider = ? AND subject = ?').run(nowIso(), provider, identity.subject);
-  // Two-step sign-in still applies: a provider account replaces the password, not the authenticator.
-  completeLogin(req, res, user, provider);
+  if (found.length > 1) throw new HttpError(409, `This ${label} account matches accounts in more than one academy. Sign in with your email instead.`);
+  inScope(found[0].scope, () => {
+    const user = found[0].user;
+    if (isLocked(user)) throw new HttpError(423, `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes.`);
+    if (linkIdentity(provider, identity, user.id)) audit(user.id, 'user', user.id, 'oauth_link', null, { provider, via: 'email match' }, req.ip);
+    db.prepare('UPDATE oauth_links SET last_used_at = ? WHERE provider = ? AND subject = ?').run(nowIso(), provider, identity.subject);
+    // Two-step sign-in still applies: a provider account replaces the password, not the authenticator.
+    completeLogin(req, res, user, provider);
+  });
 });
 
-router.get('/oauth/links', requireAuth, (req, res) => {
+router.get('/oauth/links', requireAuth, academyOnly, (req, res) => {
+  if (!tenantHasFeature('social_login')) return res.json({ links: [], providers: { google: null, apple: null }, enabled: false });
   const links = db.prepare('SELECT provider, email, created_at, last_used_at FROM oauth_links WHERE user_id = ?').all(req.user.id);
   res.json({ links, providers: providerOptions(), enabled: getConfig().auth.socialLogin });
 });
 
-router.post('/oauth/:provider/link', requireAuth, async (req, res) => {
+router.post('/oauth/:provider/link', requireAuth, academyOnly, requireFeature('social_login'), async (req, res) => {
   const provider = providerOf(req);
   limit(req, 'oauth', 20, 15 * 60000);
   const identity = await identityFrom(req, provider);
@@ -215,7 +297,7 @@ router.post('/oauth/:provider/link', requireAuth, async (req, res) => {
   res.json({ ok: true });
 });
 
-router.delete('/oauth/:provider', requireAuth, (req, res) => {
+router.delete('/oauth/:provider', requireAuth, academyOnly, (req, res) => {
   const provider = req.params.provider;
   if (!PROVIDERS[provider]) throw new HttpError(404, 'Unknown sign-in provider');
   const n = db.prepare('DELETE FROM oauth_links WHERE provider = ? AND user_id = ?').run(provider, req.user.id).changes;
@@ -229,6 +311,12 @@ router.post('/mfa/verify', (req, res) => {
   limit(req, 'mfa', 20, 15 * 60000);
   const payload = verifyToken(req.body?.mfaToken);
   if (!payload || payload.p !== 'mfa') throw new HttpError(401, 'Your sign-in timed out. Start again.');
+  const tenant = payload.o ? getTenant(payload.o) : null;
+  if (payload.o && !tenant) throw new HttpError(401, 'Your sign-in timed out. Start again.');
+  return inScope(tenant, () => verifyMfaStep(req, res, payload));
+});
+
+function verifyMfaStep(req, res, payload) {
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.uid);
   if (!user || user.status !== 'active' || !user.mfa_enabled_at) throw new HttpError(401, 'Your sign-in timed out. Start again.');
   if (isLocked(user)) throw new HttpError(423, `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes.`);
@@ -249,16 +337,24 @@ router.post('/mfa/verify', (req, res) => {
   }
   recordFailure(user);
   throw new HttpError(401, 'That code is not right. Check the time on your phone and try again.');
-});
+}
 
 /* ---------- Session ---------- */
 
 router.get('/me', requireAuth, (req, res) => {
-  res.json({ user: sessionPayload(req.user) });
+  res.json({ user: req.user.platform ? platformPayload(req.user.id) : sessionPayload(req.user) });
 });
 
 router.post('/change-password', requireAuth, (req, res) => {
   const { currentPassword, newPassword } = req.body ?? {};
+  if (req.user.platform) {
+    const row = pdb.prepare('SELECT password_hash FROM platform_admins WHERE id = ?').get(req.user.id);
+    if (!verifyPassword(String(currentPassword ?? ''), row.password_hash)) throw new HttpError(400, 'Current password is incorrect');
+    if (!newPassword || String(newPassword).length < 10) throw new HttpError(400, 'New password must be at least 10 characters');
+    pdb.prepare('UPDATE platform_admins SET password_hash = ? WHERE id = ?').run(hashPassword(String(newPassword)), req.user.id);
+    paudit(req.user.id, 'admin', req.user.id, 'password_change', null, null, req.ip);
+    return res.json({ ok: true });
+  }
   const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user.id);
   if (!verifyPassword(String(currentPassword ?? ''), row.password_hash)) throw new HttpError(400, 'Current password is incorrect');
   if (!newPassword || String(newPassword).length < 8) throw new HttpError(400, 'New password must be at least 8 characters');
@@ -269,9 +365,15 @@ router.post('/change-password', requireAuth, (req, res) => {
 
 /* ---------- Two-step sign-in setup (any staff account; required for admins if the academy says so) ---------- */
 
-const MFA_ALLOWED = ['coach', 'admin', 'manager', 'super_admin'];
+const MFA_ALLOWED = ['coach', 'admin', 'manager'];
 
-router.post('/mfa/setup', requireAuth, (req, res) => {
+/** Academy-account routes; the platform owner's account lives elsewhere. */
+function academyOnly(req, _res, next) {
+  if (req.user.platform) return next(new HttpError(400, 'Not available for the platform owner account'));
+  next();
+}
+
+router.post('/mfa/setup', requireAuth, academyOnly, (req, res) => {
   if (!MFA_ALLOWED.includes(req.user.role)) throw new HttpError(403, 'Two-step sign-in is for staff accounts');
   if (req.user.mfaEnabled) throw new HttpError(409, 'Two-step sign-in is already on');
   const secret = newTotpSecret();
@@ -280,7 +382,7 @@ router.post('/mfa/setup', requireAuth, (req, res) => {
   res.json({ secret, uri: otpauthUri(secret, req.user.email, getConfig().academyName) });
 });
 
-router.post('/mfa/enable', requireAuth, (req, res) => {
+router.post('/mfa/enable', requireAuth, academyOnly, (req, res) => {
   const row = db.prepare('SELECT mfa_secret, mfa_enabled_at FROM users WHERE id = ?').get(req.user.id);
   if (row.mfa_enabled_at) throw new HttpError(409, 'Two-step sign-in is already on');
   if (!row.mfa_secret) throw new HttpError(400, 'Start the setup first');
@@ -297,7 +399,7 @@ router.post('/mfa/enable', requireAuth, (req, res) => {
   res.json({ ok: true, recoveryCodes: recovery });
 });
 
-router.post('/mfa/disable', requireAuth, (req, res) => {
+router.post('/mfa/disable', requireAuth, academyOnly, (req, res) => {
   const row = db.prepare('SELECT password_hash, mfa_enabled_at FROM users WHERE id = ?').get(req.user.id);
   if (!row.mfa_enabled_at) throw new HttpError(400, 'Two-step sign-in is not on');
   if (!verifyPassword(String(req.body?.password ?? ''), row.password_hash)) throw new HttpError(400, 'Password is incorrect');
@@ -309,6 +411,7 @@ router.post('/mfa/disable', requireAuth, (req, res) => {
 });
 
 router.get('/mfa', requireAuth, (req, res) => {
+  if (req.user.platform) return res.json({ enabled: false, allowed: false, required: false, recoveryLeft: 0 });
   const row = db.prepare('SELECT mfa_enabled_at, mfa_recovery FROM users WHERE id = ?').get(req.user.id);
   res.json({
     enabled: Boolean(row.mfa_enabled_at),
@@ -321,8 +424,8 @@ router.get('/mfa', requireAuth, (req, res) => {
 
 /** Public flags the login screen needs. */
 router.get('/options', (_req, res) => {
-  const cfg = getConfig();
-  res.json({ otpLogin: cfg.auth.otpLogin, academyName: cfg.academyName, social: cfg.auth.socialLogin ? providerOptions() : { google: null, apple: null } });
+  // Academy-level switches (mobile codes, Google/Apple) are applied once the account is found.
+  res.json({ otpLogin: true, academyName: platformSettings().platformName, social: providerOptions() });
 });
 
 export default router;

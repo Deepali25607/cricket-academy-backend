@@ -3,19 +3,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import { db, audit } from '../db.js';
-import { requireRole, verifyPassword } from '../auth.js';
+import { verifyPassword } from '../auth.js';
+import { requirePerm } from '../permissions.js';
+import { rebind } from '../tenants.js';
 import { getConfig } from '../config.js';
-import { BACKUP_DIR, listBackups, createBackup, backupPath, backupName, restoreBackup, inspectBackup, pruneBackups } from '../backup.js';
+import { backupDir, listBackups, createBackup, backupPath, backupName, restoreBackup, inspectBackup, pruneBackups } from '../backup.js';
 import { HttpError } from '../util.js';
 
-/** Super Admin backup and restore (FR-K08). */
+/** Academy backup and restore (FR-K08), for Admins with the Backups permission. */
 const router = Router();
-router.use(requireRole('super_admin'));
-
-fs.mkdirSync(BACKUP_DIR, { recursive: true });
+router.use(requirePerm('backups.manage'));
 const upload = multer({
   storage: multer.diskStorage({
-    destination: BACKUP_DIR,
+    // Resolved per request: each academy has its own folder.
+    destination: (req, _file, cb) => {
+      const dir = req.backupDir;
+      fs.mkdirSync(dir, { recursive: true });
+      cb(null, dir);
+    },
     filename: (_req, _file, cb) => cb(null, backupName('upload')),
   }),
   limits: { fileSize: 500 * 1024 * 1024, files: 1 },
@@ -30,7 +35,7 @@ function confirmPassword(req) {
 router.get('/', (_req, res) => {
   const backups = listBackups();
   const last = backups.find((b) => b.kind === 'daily' || b.kind === 'manual');
-  res.json({ backups, settings: getConfig().backup, lastBackupAt: last?.created_at ?? null, folder: path.relative(process.cwd(), BACKUP_DIR) || BACKUP_DIR });
+  res.json({ backups, settings: getConfig().backup, lastBackupAt: last?.created_at ?? null, folder: path.relative(process.cwd(), backupDir()) || backupDir() });
 });
 
 router.post('/', (req, res) => {
@@ -60,7 +65,7 @@ router.post('/:name/restore', (req, res) => {
 });
 
 /** Upload a backup file (e.g. from off-site storage). It is checked and kept; restoring is a separate step. */
-router.post('/upload', upload.single('file'), (req, res) => {
+router.post('/upload', (req, _res, next) => ((req.backupDir = backupDir()), next()), upload.single('file'), rebind, (req, res) => {
   if (!req.file) throw new HttpError(400, 'Choose a backup file');
   try {
     const summary = inspectBackup(req.file.path);

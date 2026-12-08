@@ -1,5 +1,8 @@
 import 'dotenv/config';
-import { seed, DEMO_PASSWORD } from './seed.js';
+import { DEMO_PASSWORD } from './seed.js';
+import { seedPlatformDemo } from './platform/demo.js';
 
-seed();
-console.log(`Demo data loaded. All demo accounts use the password ${DEMO_PASSWORD}.`);
+seedPlatformDemo();
+console.log(`Demo platform loaded: 3 academies. All demo accounts use the password ${DEMO_PASSWORD}.`);
+console.log('  Platform owner: superadmin@academy.test');
+console.log('  Academies: admin@academy.test (Premium) · admin@edenstrikers.test (trial) · admin@lordsjuniors.test (lapsed)');

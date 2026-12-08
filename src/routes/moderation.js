@@ -18,7 +18,7 @@ const router = Router();
 /** Head Coach, Admins and Super Admins moderate. */
 function assertModerator(user) {
   if (user.role === 'coach' && user.isHeadCoach) return;
-  if (['admin', 'super_admin'].includes(user.role) && can(user, 'ratings.moderate')) return;
+  if (['admin'].includes(user.role) && can(user, 'ratings.moderate')) return;
   throw new HttpError(403, 'Only the Head Coach or an Admin can moderate evaluations');
 }
 

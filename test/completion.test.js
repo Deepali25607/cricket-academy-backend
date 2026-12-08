@@ -92,9 +92,9 @@ test('backup and restore: data rolls back, audit trail only grows', () => {
   assert.throws(() => backupPath('../academy.db'), /not found/);
 });
 
-test('a backup without an active Super Admin is refused', () => {
-  db.prepare("UPDATE users SET status = 'inactive' WHERE role = 'super_admin'").run();
+test('a backup without an active full Admin is refused', () => {
+  db.prepare("UPDATE users SET status = 'inactive' WHERE role IN ('admin','super_admin')").run();
   const b = createBackup('manual');
-  db.prepare("UPDATE users SET status = 'active' WHERE role = 'super_admin'").run();
-  assert.throws(() => restoreBackup(backupPath(b.name)), /no active Super Admin/);
+  db.prepare("UPDATE users SET status = 'active' WHERE role IN ('admin','super_admin')").run();
+  assert.throws(() => restoreBackup(backupPath(b.name)), /no active Admin/);
 });

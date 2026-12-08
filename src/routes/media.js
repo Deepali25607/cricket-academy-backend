@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db, nowIso, audit } from '../db.js';
-import { requireAuth, signMedia, verifyMedia } from '../auth.js';
+import { requireAuth, academyGate, signMedia, verifyMedia } from '../auth.js';
+import { rebind, requireFeature, assertWithinLimit } from '../tenants.js';
 import { assertStudentAccess, coachBatchIds } from '../access.js';
 import { getConfig } from '../config.js';
 import { HttpError } from '../util.js';
@@ -36,22 +37,22 @@ mediaRouter.get('/:file', (req, res) => {
 
 /** API router for uploads and deletes (FR-C03). */
 export const videoRouter = Router();
-videoRouter.use(requireAuth);
+videoRouter.use(requireAuth, academyGate);
 
 function assertCanManage(user, studentId) {
   const student = db.prepare('SELECT id, batch_id FROM students WHERE id = ?').get(Number(studentId));
   if (!student) throw new HttpError(404, 'Student not found');
-  if (user.role === 'super_admin') return student;
   if (user.role === 'admin' && can(user, 'videos.upload')) return student;
   if (user.role === 'coach' && can(user, 'videos.upload') && coachBatchIds(user.coachId).includes(student.batch_id)) return student;
   if (user.role === 'student' && user.studentId === student.id && getConfig().allowStudentUploads) return student;
   throw new HttpError(403, 'You cannot upload videos for this student');
 }
 
-videoRouter.post('/', upload.single('video'), (req, res) => {
+videoRouter.post('/', requireFeature('video'), upload.single('video'), rebind, (req, res) => {
   const cleanup = () => req.file && fs.rm(req.file.path, () => {});
   try {
     if (!req.file) throw new HttpError(400, 'Attach a video file');
+    assertWithinLimit('storageGb', req.file.size / 1024 ** 3);
     const { studentId, sessionId, discipline } = req.body ?? {};
     assertCanManage(req.user, studentId);
     if (discipline && !['batting', 'bowling', 'fielding'].includes(discipline)) throw new HttpError(400, 'Invalid discipline');
@@ -100,7 +101,7 @@ function loadVideo(user, id) {
 
 /** Coaches of the player's batch and admins annotate; everyone who can see the video reads. */
 function canAnnotate(user, v) {
-  if (['admin', 'super_admin'].includes(user.role)) return true;
+  if (['admin'].includes(user.role)) return true;
   if (user.role !== 'coach') return false;
   const batch = db.prepare('SELECT batch_id FROM students WHERE id = ?').get(v.student_id)?.batch_id;
   return coachBatchIds(user.coachId).includes(batch);
@@ -167,7 +168,7 @@ videoRouter.delete('/:id/annotations/:aid', (req, res) => {
   const v = loadVideo(req.user, req.params.id);
   const a = db.prepare('SELECT * FROM video_annotations WHERE id = ? AND video_id = ?').get(Number(req.params.aid), v.id);
   if (!a) throw new HttpError(404, 'Annotation not found');
-  if (a.author_id !== req.user.id && !['admin', 'super_admin'].includes(req.user.role)) throw new HttpError(403, 'You can only delete your own notes');
+  if (a.author_id !== req.user.id && !['admin'].includes(req.user.role)) throw new HttpError(403, 'You can only delete your own notes');
   db.prepare('DELETE FROM video_annotations WHERE id = ?').run(a.id);
   res.json({ ok: true });
 });

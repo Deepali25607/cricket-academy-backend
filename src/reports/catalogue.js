@@ -12,7 +12,7 @@ import { branchBatchIds } from '../routes/branches.js';
  * ({ title, subtitle, columns, rows }) so one renderer serves screen, Excel and PDF.
  */
 
-const STAFF = ['admin', 'manager', 'super_admin'];
+const STAFF = ['admin', 'manager'];
 const ALL_STAFF = ['coach', ...STAFF];
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
