@@ -1,0 +1,124 @@
+import crypto from 'node:crypto';
+import { db } from './db.js';
+import { HttpError } from './util.js';
+import { getConfig } from './config.js';
+import { permissionsFor } from './permissions.js';
+
+const TOKEN_TTL_SECONDS = 8 * 60 * 60; // session timeout (FR-A07)
+
+let warned = false;
+function secret() {
+  const s = process.env.AUTH_SECRET;
+  if (s) return s;
+  if (!warned) {
+    console.warn('[auth] AUTH_SECRET is not set; using an insecure development secret.');
+    warned = true;
+  }
+  return 'dev-only-insecure-secret';
+}
+
+const hmac = (data) => crypto.createHmac('sha256', secret()).update(data).digest('base64url');
+
+function safeEqual(a, b) {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `${salt}:${crypto.scryptSync(password, salt, 64).toString('hex')}`;
+}
+
+export function verifyPassword(password, stored) {
+  const [salt, hash] = String(stored).split(':');
+  if (!salt || !hash) return false;
+  const candidate = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(hash, 'hex');
+  return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
+}
+
+export function signToken(payload, ttl = TOKEN_TTL_SECONDS) {
+  const body = Buffer.from(JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + ttl })).toString(
+    'base64url'
+  );
+  return `${body}.${hmac(body)}`;
+}
+
+export function verifyToken(token) {
+  const [body, sig] = String(token).split('.');
+  if (!body || !sig || !safeEqual(sig, hmac(body))) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString());
+    return payload.exp > Date.now() / 1000 ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Signed, time-limited media URLs (NFR-03). */
+export function signMedia(file, ttl = 3600) {
+  const exp = Math.floor(Date.now() / 1000) + ttl;
+  return `/media/${encodeURIComponent(file)}?exp=${exp}&sig=${hmac(`${file}:${exp}`)}`;
+}
+
+export function verifyMedia(file, exp, sig) {
+  return Number(exp) > Date.now() / 1000 && typeof sig === 'string' && safeEqual(sig, hmac(`${file}:${exp}`));
+}
+
+export function randomPassword() {
+  return `Cd-${crypto.randomBytes(4).toString('hex')}`;
+}
+
+export function loadUser(id) {
+  const u = db
+    .prepare(
+      `SELECT u.id, u.name, u.email, u.mobile, u.role, u.status, u.last_login, u.mfa_enabled_at, u.branch_id, br.name AS branch_name,
+         u.custom_role_id, r.name AS custom_role_name
+       FROM users u LEFT JOIN branches br ON br.id = u.branch_id LEFT JOIN roles r ON r.id = u.custom_role_id AND r.base_role = u.role
+       WHERE u.id = ?`
+    )
+    .get(id);
+  if (!u) return null;
+  const { mfa_enabled_at, branch_id, branch_name, custom_role_id, custom_role_name, ...user } = u;
+  user.mfaEnabled = Boolean(mfa_enabled_at);
+  if (custom_role_name) Object.assign(user, { customRoleId: custom_role_id, customRoleName: custom_role_name });
+  user.permissions = permissionsFor(u);
+  // Only Managers are branch-scoped; other roles ignore a stray branch_id.
+  if (u.role === 'manager' && branch_id) Object.assign(user, { branchId: branch_id, branchName: branch_name });
+  if (u.role === 'student') user.studentId = db.prepare('SELECT id FROM students WHERE user_id = ?').get(u.id)?.id;
+  if (u.role === 'coach') {
+    const c = db.prepare('SELECT id, is_head FROM coaches WHERE user_id = ?').get(u.id);
+    user.coachId = c?.id;
+    user.isHeadCoach = Boolean(c?.is_head);
+  }
+  return user;
+}
+
+export const MFA_ROLES = ['admin', 'super_admin'];
+
+/** True when the academy requires two-step sign-in for this user but they have not set it up. */
+export const mfaSetupRequired = (user) => MFA_ROLES.includes(user.role) && !user.mfaEnabled && getConfig().auth.requireAdminMfa;
+
+export function requireAuth(req, _res, next) {
+  const header = req.get('authorization') || '';
+  const payload = header.startsWith('Bearer ') && verifyToken(header.slice(7));
+  // Tokens with a purpose (e.g. a half-finished two-step sign-in) are not session tokens.
+  const user = payload && !payload.p && loadUser(payload.uid);
+  if (!user || user.status !== 'active') return next(new HttpError(401, 'Please sign in to continue'));
+  req.user = user;
+  next();
+}
+
+/** Blocks admins who must set up two-step sign-in first; mounted after requireAuth on the main API. */
+export function requireMfaSetup(req, _res, next) {
+  if (mfaSetupRequired(req.user)) return next(new HttpError(403, 'Set up two-step sign-in to continue', 'mfa_setup_required'));
+  next();
+}
+
+export const requireRole =
+  (...roles) =>
+  (req, _res, next) =>
+    roles.includes(req.user.role) ? next() : next(new HttpError(403, 'You do not have access to this'));
+
+export const STAFF = ['admin', 'manager', 'super_admin'];
