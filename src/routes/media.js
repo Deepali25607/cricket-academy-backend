@@ -17,14 +17,26 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const MAX_BYTES = 200 * 1024 * 1024; // NFR-08
 
+/** Only real video containers are stored; the extension is chosen by us, never taken as-is from the client. */
+const VIDEO_TYPES = { '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.3gp': 'video/3gpp', '.mkv': 'video/x-matroska' };
+const videoExt = (name) => {
+  const ext = path.extname(String(name ?? '')).toLowerCase();
+  return VIDEO_TYPES[ext] ? ext : null;
+};
+
+/** A stored file name must be a plain name inside uploads/ (restored backups could hold anything). */
+export const safeMediaName = (name) => typeof name === 'string' && name.length > 0 && path.basename(name) === name && !name.startsWith('.');
+
 const upload = multer({
   storage: multer.diskStorage({
     destination: UPLOAD_DIR,
-    filename: (_req, file, cb) => cb(null, `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase().slice(0, 6)}`),
+    filename: (_req, file, cb) => cb(null, `${crypto.randomUUID()}${videoExt(file.originalname)}`),
   }),
   limits: { fileSize: MAX_BYTES, files: 1 },
   fileFilter: (_req, file, cb) =>
-    file.mimetype.startsWith('video/') ? cb(null, true) : cb(new HttpError(400, 'Only video files can be uploaded')),
+    file.mimetype.startsWith('video/') && videoExt(file.originalname)
+      ? cb(null, true)
+      : cb(new HttpError(400, 'Only video files (MP4, MOV, WebM, 3GP, MKV) can be uploaded')),
 });
 
 /** Public router: serves media only with a valid, unexpired signature (NFR-03). */
@@ -32,7 +44,15 @@ export const mediaRouter = Router();
 mediaRouter.get('/:file', (req, res) => {
   const file = path.basename(req.params.file);
   if (!verifyMedia(file, req.query.exp, req.query.sig)) throw new HttpError(403, 'This link has expired');
-  res.sendFile(path.join(UPLOAD_DIR, file), { headers: { 'Cache-Control': 'private, max-age=600' } });
+  // Never let a stored file be interpreted as a page on our origin.
+  res.sendFile(path.join(UPLOAD_DIR, file), {
+    headers: {
+      'Cache-Control': 'private, max-age=600',
+      'Content-Type': VIDEO_TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    },
+  });
 });
 
 /** API router for uploads and deletes (FR-C03). */
@@ -83,7 +103,7 @@ videoRouter.delete('/:id', (req, res) => {
   if (!v) throw new HttpError(404, 'Video not found');
   if (req.user.role !== 'admin') assertCanManage(req.user, v.student_id);
   db.prepare('DELETE FROM videos WHERE id = ?').run(v.id);
-  fs.rm(path.join(UPLOAD_DIR, v.filename), () => {});
+  if (safeMediaName(v.filename)) fs.rm(path.join(UPLOAD_DIR, v.filename), () => {});
   audit(req.user.id, 'video', v.id, 'delete', { original_name: v.original_name, student_id: v.student_id }, null, req.ip);
   res.json({ ok: true });
 });

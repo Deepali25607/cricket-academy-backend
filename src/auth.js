@@ -9,6 +9,16 @@ import { pdb } from './platform/store.js';
 
 const TOKEN_TTL_SECONDS = 8 * 60 * 60; // session timeout (FR-A07)
 
+/** Placeholder values that must never sign real sessions. */
+const WEAK_SECRETS = new Set(['change-me', 'changeme', 'secret', 'dev-only-insecure-secret']);
+
+/** Production refuses to start without a strong AUTH_SECRET: anyone could otherwise forge sessions. */
+export function assertAuthSecret() {
+  const s = process.env.AUTH_SECRET ?? '';
+  if (process.env.NODE_ENV === 'production' && (s.length < 32 || WEAK_SECRETS.has(s)))
+    throw new Error('AUTH_SECRET must be set to a random value of at least 32 characters in production (e.g. openssl rand -hex 32).');
+}
+
 let warned = false;
 function secret() {
   const s = process.env.AUTH_SECRET;
@@ -113,6 +123,14 @@ export function loadPlatformAdmin(id) {
  * Session check. Academy tokens carry the academy id (`o`): the rest of the request then runs
  * against that academy's database. Platform owner tokens carry `pa` instead.
  */
+/**
+ * A short fingerprint of the account's password hash, carried in the session token.
+ * Changing or resetting the password changes it, which ends every existing session.
+ */
+const stamp = (hash) => hmac(`stamp:${hash ?? ''}`).slice(0, 12);
+export const userStamp = (id) => stamp(db.prepare('SELECT password_hash FROM users WHERE id = ?').get(id)?.password_hash);
+export const adminStamp = (id) => stamp(pdb.prepare('SELECT password_hash FROM platform_admins WHERE id = ?').get(id)?.password_hash);
+
 export function requireAuth(req, _res, next) {
   const header = req.get('authorization') || '';
   const payload = header.startsWith('Bearer ') && verifyToken(header.slice(7));
@@ -121,7 +139,7 @@ export function requireAuth(req, _res, next) {
   if (!payload || payload.p) return denied();
   if (payload.pa) {
     const admin = loadPlatformAdmin(payload.pa);
-    if (!admin || admin.status !== 'active') return denied();
+    if (!admin || admin.status !== 'active' || payload.s !== adminStamp(admin.id)) return denied();
     req.user = admin;
     return next();
   }
@@ -133,7 +151,7 @@ export function requireAuth(req, _res, next) {
   req.tenant = tenant;
   const run = () => {
     const user = loadUser(payload.uid);
-    if (!user || user.status !== 'active') return denied();
+    if (!user || user.status !== 'active' || payload.s !== userStamp(user.id)) return denied();
     req.user = user;
     next();
   };

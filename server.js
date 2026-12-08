@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
-import { requireAuth, academyGate, requirePlatformAdmin } from './src/auth.js';
+import { requireAuth, academyGate, requirePlatformAdmin, assertAuthSecret } from './src/auth.js';
 import { requireFeature } from './src/tenants.js';
 import { pdb } from './src/platform/store.js';
 import { ensureDefaultPlans, ensurePlatformAdmin, migrateLegacy } from './src/platform/bootstrap.js';
@@ -34,16 +34,28 @@ import { startJobs } from './src/jobs.js';
 const PORT = Number(process.env.PORT) || 5000;
 const ORIGINS = (process.env.CORS_ORIGIN || 'http://localhost:5173,http://localhost:5174').split(',');
 
+assertAuthSecret();
+
 // First run of the multi-academy platform: upgrade an existing academy, or load the demo platform.
+// The demo (published passwords) never loads in production unless explicitly asked for with SEED_DEMO=1.
+const isProd = process.env.NODE_ENV === 'production';
 if (!pdb.prepare('SELECT 1 FROM organizations').get() && !migrateLegacy()) {
-  console.log('No academies yet – loading the demo platform…');
-  seedPlatformDemo();
+  if (!isProd || process.env.SEED_DEMO === '1') {
+    console.log('No academies yet – loading the demo platform…');
+    if (isProd) console.warn('[demo] SEED_DEMO=1: demo accounts with the published password are live. Do not use this for real academies.');
+    seedPlatformDemo();
+  } else {
+    console.log('No academies yet. Sign in as the platform owner (PLATFORM_ADMIN_EMAIL) to create the first one.');
+  }
 }
 ensureDefaultPlans();
 ensurePlatformAdmin();
 
 const app = express();
 app.disable('x-powered-by');
+// Behind Render (and Vercel's rewrite) the client address arrives in X-Forwarded-For. Rate limits key on it,
+// so trust exactly the number of proxy hops in front of the app (TRUST_PROXY, e.g. 2 for Vercel → Render).
+if (process.env.TRUST_PROXY) app.set('trust proxy', /^\d+$/.test(process.env.TRUST_PROXY) ? Number(process.env.TRUST_PROXY) : process.env.TRUST_PROXY);
 app.use(cors({ origin: ORIGINS }));
 app.use(express.json({ limit: '2mb' }));
 
@@ -95,5 +107,6 @@ if (process.env.DISABLE_JOBS !== '1') startJobs();
 
 app.listen(PORT, () => {
   console.log(`🏏 Cricket Academy API on http://localhost:${PORT}`);
-  console.log(`   Demo (password ${DEMO_PASSWORD}): platform owner superadmin@academy.test · academy logins student@ parent@ coach@ admin@ manager@ academy.test`);
+  if (!isProd || process.env.SEED_DEMO === '1')
+    console.log(`   Demo (password ${DEMO_PASSWORD}): platform owner superadmin@academy.test · academy logins student@ parent@ coach@ admin@ manager@ academy.test`);
 });

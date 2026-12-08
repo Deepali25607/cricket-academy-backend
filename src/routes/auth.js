@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { db, nowIso, audit } from '../db.js';
 import { getConfig } from '../config.js';
-import { hashPassword, verifyPassword, signToken, verifyToken, loadUser, loadPlatformAdmin, requireAuth, mfaSetupRequired, MFA_ROLES } from '../auth.js';
+import { hashPassword, verifyPassword, signToken, verifyToken, loadUser, loadPlatformAdmin, requireAuth, mfaSetupRequired, MFA_ROLES, userStamp, adminStamp } from '../auth.js';
 import { accountScopes, inScope, getTenant } from '../tenants.js';
 import { currentTenant } from '../db.js';
 import { pdb, pnow, paudit, platformSettings } from '../platform/store.js';
@@ -95,7 +95,7 @@ function completeLogin(req, res, user, method) {
 function finish(req, res, user, method) {
   db.prepare('UPDATE users SET last_login = ? WHERE id = ?').run(nowIso(), user.id);
   if (method !== 'password' || MFA_ROLES.includes(user.role)) audit(user.id, 'user', user.id, 'login', null, { method }, req.ip);
-  res.json({ token: signToken({ uid: user.id, o: currentTenant()?.id }), user: sessionPayload(user) });
+  res.json({ token: signToken({ uid: user.id, o: currentTenant()?.id, s: userStamp(user.id) }), user: sessionPayload(user) });
 }
 
 /* ---------- Email + password (FR-A02, FR-A07) ---------- */
@@ -142,7 +142,7 @@ function platformLogin(req, res, owner, password, invalid) {
   }
   pdb.prepare('UPDATE platform_admins SET failed_attempts = 0, locked_until = NULL, last_login = ? WHERE id = ?').run(pnow(), owner.id);
   paudit(owner.id, 'admin', owner.id, 'login', null, { method: 'password' }, req.ip);
-  res.json({ token: signToken({ pa: owner.id }), user: platformPayload(owner.id) });
+  res.json({ token: signToken({ pa: owner.id, s: adminStamp(owner.id) }), user: platformPayload(owner.id) });
 }
 
 /* ---------- Mobile number + one-time SMS code (FR-A02) ---------- */
@@ -353,14 +353,15 @@ router.post('/change-password', requireAuth, (req, res) => {
     if (!newPassword || String(newPassword).length < 10) throw new HttpError(400, 'New password must be at least 10 characters');
     pdb.prepare('UPDATE platform_admins SET password_hash = ? WHERE id = ?').run(hashPassword(String(newPassword)), req.user.id);
     paudit(req.user.id, 'admin', req.user.id, 'password_change', null, null, req.ip);
-    return res.json({ ok: true });
+    // Other devices are signed out; this one gets a fresh session.
+    return res.json({ ok: true, token: signToken({ pa: req.user.id, s: adminStamp(req.user.id) }) });
   }
   const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user.id);
   if (!verifyPassword(String(currentPassword ?? ''), row.password_hash)) throw new HttpError(400, 'Current password is incorrect');
   if (!newPassword || String(newPassword).length < 8) throw new HttpError(400, 'New password must be at least 8 characters');
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(String(newPassword)), req.user.id);
   audit(req.user.id, 'user', req.user.id, 'password_change', null, null, req.ip);
-  res.json({ ok: true });
+  res.json({ ok: true, token: signToken({ uid: req.user.id, o: currentTenant()?.id, s: userStamp(req.user.id) }) });
 });
 
 /* ---------- Two-step sign-in setup (any staff account; required for admins if the academy says so) ---------- */

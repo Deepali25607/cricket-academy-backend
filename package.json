@@ -11,7 +11,8 @@
     "start": "node --disable-warning=ExperimentalWarning server.js",
     "dev": "nodemon",
     "seed": "node --disable-warning=ExperimentalWarning src/seed-cli.js",
-    "test": "node --test"
+    "test": "node --test",
+    "test:e2e": "node --test --test-reporter=spec e2e/api.e2e.mjs"
   },
   "keywords": [],
   "author": "",

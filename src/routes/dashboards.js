@@ -275,7 +275,8 @@ router.get('/rankings', (req, res) => {
   }
 
   let entries = academySnapshot({ cfg });
-  if (req.user.branchId) {
+  // Coaches rank only the players they coach; branch managers only their branch; the Head Coach sees all.
+  if (req.user.branchId || (req.user.role === 'coach' && !req.user.isHeadCoach)) {
     const own = new Set(visibleStudentIds(req.user));
     entries = entries.filter((e) => own.has(e.id));
   }

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { db, DATA_DIR, nowIso, audit, currentTenant } from './db.js';
 import { HttpError } from './util.js';
+import { usage } from './tenants.js';
 
 /**
  * Database backup and restore (FR-K08, NFR-15).
@@ -99,6 +100,31 @@ export function inspectBackup(file) {
 const cols = (schema, table) => db.prepare(`PRAGMA ${schema}.table_info("${table}")`).all().map((c) => c.name);
 
 /** Replace the live data with the backup's. Takes a pre-restore snapshot first. */
+const UPLOAD_DIR = path.join(import.meta.dirname, '..', 'uploads');
+const LIMIT_WORDS = { players: 'active players', staff: 'staff accounts', branches: 'active branches', storageGb: 'GB of video storage' };
+
+/**
+ * A backup file is untrusted input: video rows must point at plain file names inside uploads/,
+ * their sizes come from the real files, and the result must fit the academy's plan.
+ */
+function checkRestoredContent() {
+  for (const v of db.prepare('SELECT id, filename FROM videos').all()) {
+    const name = v.filename;
+    if (typeof name !== 'string' || !name || path.basename(name) !== name || name.startsWith('.'))
+      throw new HttpError(400, 'The backup contains an invalid video file name, so it was not restored');
+    const file = path.join(UPLOAD_DIR, name);
+    if (fs.existsSync(file)) db.prepare('UPDATE videos SET size = ? WHERE id = ?').run(fs.statSync(file).size, v.id);
+  }
+  const t = currentTenant();
+  if (!t) return;
+  const { limits, plan } = t.access();
+  const used = usage();
+  for (const [k, max] of Object.entries(limits)) {
+    if (max != null && used[k] > max)
+      throw new HttpError(400, `The backup has ${used[k]} ${LIMIT_WORDS[k] ?? k}, more than the ${plan?.name ?? 'current'} plan allows (${max}). Upgrade first, then restore.`);
+  }
+}
+
 export function restoreBackup(file, { userId = null, ip = null, label } = {}) {
   const summary = inspectBackup(file);
   const safety = createBackup('pre-restore');
@@ -131,6 +157,7 @@ export function restoreBackup(file, { userId = null, ip = null, label } = {}) {
       const problems = db.prepare('PRAGMA main.foreign_key_check').all().filter((p) => p.table !== 'audit_log');
       if (problems.length) throw new HttpError(400, `The backup has ${problems.length} broken links between records, so it was not restored`);
       db.exec("UPDATE users SET role = 'admin' WHERE role = 'super_admin'");
+      checkRestoredContent();
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');

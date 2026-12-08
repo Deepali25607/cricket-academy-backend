@@ -98,3 +98,12 @@ test('a backup without an active full Admin is refused', () => {
   db.prepare("UPDATE users SET status = 'active' WHERE role IN ('admin','super_admin')").run();
   assert.throws(() => restoreBackup(backupPath(b.name)), /no active Admin/);
 });
+
+test('a backup whose video rows point outside uploads/ is refused', () => {
+  const now = new Date().toISOString();
+  const uid = Number(db.prepare("INSERT INTO users (name, email, password_hash, role, created_at) VALUES ('Kid', 'kid@x.test', 'x', 'student', ?)").run(now).lastInsertRowid);
+  const sid = Number(db.prepare('INSERT INTO students (user_id) VALUES (?)').run(uid).lastInsertRowid);
+  db.prepare("INSERT INTO videos (student_id, filename, original_name, mime, size, uploaded_by, created_at) VALUES (?, '../data/platform.db', 'x.mp4', 'video/mp4', 1, 1, ?)").run(sid, now);
+  const b = createBackup('manual');
+  assert.throws(() => restoreBackup(backupPath(b.name)), /invalid video file name/);
+});

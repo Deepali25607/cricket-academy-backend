@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { db, tx, nowIso, audit } from '../db.js';
 import { requireRole, hashPassword, randomPassword } from '../auth.js';
-import { visibleBatchIds } from '../access.js';
+import { visibleBatchIds, assertUserInScope, effectiveBranchId } from '../access.js';
 import { HttpError } from '../util.js';
 import { deleteTemplate, notifyTemplateDeleted } from './face.js';
 import { requirePerm, can } from '../permissions.js';
@@ -37,6 +37,10 @@ function saveBatch(id, body) {
   const branchId = branch_id ? Number(branch_id) : null;
   if (branchId && !db.prepare('SELECT 1 FROM branches WHERE id = ?').get(branchId)) throw new HttpError(400, 'Unknown branch');
   if (!name?.trim() || !age_group || !skill_level) throw new HttpError(400, 'name, age_group and skill_level are required');
+  if (Array.isArray(coachIds)) {
+    const known = new Set(db.prepare('SELECT id FROM coaches').all().map((r) => r.id));
+    if (coachIds.some((c) => !known.has(Number(c)))) throw new HttpError(400, 'Unknown coach');
+  }
   const values = [name.trim(), age_group, skill_level, venue ?? null, schedule_days ?? null, start_time ?? null, end_time ?? null, branchId];
   if (id) {
     db.prepare(
@@ -57,8 +61,11 @@ function saveBatch(id, body) {
   return id;
 }
 
+/** A branch-scoped manager keeps batches in their own branch. */
+const scopedBatchBody = (user, body) => (user.branchId ? { ...body, branch_id: effectiveBranchId(user, body?.branch_id) } : body);
+
 router.post('/batches', requirePerm('batches.manage'), (req, res) => {
-  const id = tx(() => saveBatch(null, req.body));
+  const id = tx(() => saveBatch(null, scopedBatchBody(req.user, req.body)));
   audit(req.user.id, 'batch', id, 'create', null, req.body, req.ip);
   res.status(201).json({ id });
 });
@@ -66,8 +73,8 @@ router.post('/batches', requirePerm('batches.manage'), (req, res) => {
 router.put('/batches/:id', requirePerm('batches.manage'), (req, res) => {
   const id = Number(req.params.id);
   const before = db.prepare('SELECT * FROM batches WHERE id = ?').get(id);
-  if (!before) throw new HttpError(404, 'Batch not found');
-  tx(() => saveBatch(id, req.body));
+  if (!before || (req.user.branchId && before.branch_id !== req.user.branchId)) throw new HttpError(404, 'Batch not found');
+  tx(() => saveBatch(id, scopedBatchBody(req.user, req.body)));
   audit(req.user.id, 'batch', id, 'update', before, req.body, req.ip);
   res.json({ ok: true });
 });
@@ -156,6 +163,7 @@ router.patch('/users/:id/status', requirePerm('staff.manage', 'players.manage'),
   }
   const isPlayerSide = ['student', 'parent'].includes(target.role);
   if (!can(req.user, isPlayerSide ? 'players.manage' : 'staff.manage')) throw new HttpError(403, 'You do not have access to this');
+  if (isPlayerSide) assertUserInScope(req.user, id);
   if (id === req.user.id) throw new HttpError(400, 'You cannot change your own status');
   db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, id);
   audit(req.user.id, 'user', id, 'status', { status: target.status }, { status }, req.ip);

@@ -75,7 +75,7 @@ function rateLimit(kioskId) {
 
 /** Pairing codes look like ck_<academy>.<secret>; single-academy installs use ck_<secret>. */
 const academyOfToken = (token) => {
-  const m = /^ck_([a-z0-9-]+)./i.exec(String(token ?? ''));
+  const m = /^ck_([a-z0-9-]+)\./i.exec(String(token ?? ''));
   return m ? tenantBySlug(m[1]) : null;
 };
 
@@ -94,7 +94,7 @@ kioskPublic.use((req, _res, next) => {
     next();
   };
   if (tenant) return inTenant(tenant, check);
-  if (/^ck_[a-z0-9-]+./i.test(String(token ?? ''))) return next(notPaired); // an academy that no longer exists
+  if (/^ck_[a-z0-9-]+\./i.test(String(token ?? ''))) return next(notPaired); // an academy that no longer exists
   try {
     return check();
   } catch {

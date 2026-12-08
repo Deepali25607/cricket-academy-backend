@@ -92,6 +92,25 @@ function branchStudentIds(branchId) {
     .map((r) => r.id);
 }
 
+/** A branch-scoped user may only place players in batches of their own branch (no batch is fine). */
+export function assertBatchInScope(user, batchId) {
+  if (!user.branchId || batchId == null || batchId === '') return;
+  if (!branchBatchList(user.branchId).includes(Number(batchId))) throw new HttpError(404, 'Batch not found');
+}
+
+/** A branch-scoped user may only change players (and their parents) of their own branch. */
+export function assertUserInScope(user, targetUserId) {
+  if (!user.branchId) return;
+  const own = branchStudentIds(user.branchId);
+  const sid = db.prepare('SELECT id FROM students WHERE user_id = ?').get(targetUserId)?.id;
+  if (sid != null) {
+    if (!own.includes(sid)) throw new HttpError(404, 'User not found');
+    return;
+  }
+  const children = db.prepare('SELECT student_id AS id FROM parent_students WHERE parent_user_id = ?').all(targetUserId).map((r) => r.id);
+  if (!children.length || !children.some((c) => own.includes(c))) throw new HttpError(404, 'User not found');
+}
+
 /**
  * The branch filter a staff member may use. A branch-scoped Manager is always limited to their branch,
  * and asking for another branch is a 404 like any other record they can't see.

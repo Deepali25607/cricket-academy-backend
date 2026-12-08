@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { db, tx, nowIso, audit } from '../db.js';
 import { requireRole, hashPassword, randomPassword } from '../auth.js';
-import { visibleStudentIds, coachStudentIds, assertStudentAccess } from '../access.js';
+import { visibleStudentIds, coachStudentIds, assertStudentAccess, assertBatchInScope } from '../access.js';
 import { academySnapshot } from '../scoring/engine.js';
 import { buildProfile } from '../scoring/profile.js';
 import { HttpError, ageGroupFor, today } from '../util.js';
@@ -46,6 +46,7 @@ function validateStudent(input) {
 function createStudent(input, actor) {
   const errors = validateStudent(input);
   if (errors.length) throw new HttpError(400, errors.join('; '));
+  assertBatchInScope(actor, input.batch_id);
   if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(input.email.trim()))
     throw new HttpError(409, `A user with email ${input.email} already exists`);
 
@@ -137,7 +138,9 @@ router.patch('/:id', requirePerm('players.manage'), (req, res) => {
   const id = Number(req.params.id);
   const before = db.prepare('SELECT * FROM students WHERE id = ?').get(id);
   if (!before) throw new HttpError(404, 'Student not found');
+  assertStudentAccess(req.user, id);
   const changes = Object.fromEntries(Object.entries(req.body ?? {}).filter(([k]) => EDITABLE.includes(k)));
+  if ('batch_id' in changes) assertBatchInScope(req.user, changes.batch_id);
   const errors = validateStudent({ name: 'x', email: 'x@x.x', ...changes });
   if (errors.length) throw new HttpError(400, errors.join('; '));
 

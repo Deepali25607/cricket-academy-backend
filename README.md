@@ -24,8 +24,17 @@ npm run dev
 | `npm run dev`  | API with auto-reload                           |
 | `npm run seed` | Wipe all academies and reload the demo platform (3 academies) |
 | `npm test`     | Scoring, face, calibration, TOTP (RFC 6238 vectors), message screening, backup/restore, permissions and multi-academy (tenancy, plans, subscription dates) tests |
+| `npm run test:e2e` | End-to-end API suite (~80 tests: auth, role matrix, IDOR, academy isolation, plans and subscriptions, daily workflows, injection, media). Needs the API running with demo data (`E2E_BASE`, default `http://localhost:5000`); it refuses hosted URLs. Run `npm run seed` afterwards to remove the QA data it creates. |
 
 Copy `.env.example` to `.env` and set a long random `AUTH_SECRET` and a 64-hex-character `FACE_KEY` before deploying anywhere.
+
+With `NODE_ENV=production`:
+
+- The API **refuses to start** unless `AUTH_SECRET` is at least 32 random characters (e.g. `openssl rand -hex 32`). Without it, anyone could forge a session.
+- The demo academies (with the published password) are **not** loaded. Set `PLATFORM_ADMIN_EMAIL` / `PLATFORM_ADMIN_PASSWORD` and create academies from the console, or set `SEED_DEMO=1` for a demo deployment only.
+- Set `TRUST_PROXY` to the number of proxies in front of the API (`1` on Render alone, `2` for Vercel → Render) so sign-in rate limits apply per visitor, not per proxy.
+
+Changing or resetting a password ends every other session for that account.
 
 ### Demo accounts (password `Cricket@123`)
 
