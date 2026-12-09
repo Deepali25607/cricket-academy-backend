@@ -101,7 +101,10 @@ router.get('/users', requirePerm('staff.manage'), (req, res) => {
       `SELECT u.id, u.name, u.email, u.mobile, u.role, u.status, u.last_login, u.created_at, u.branch_id, br.name AS branch_name,
          u.mfa_enabled_at IS NOT NULL AS mfa, u.custom_role_id, r.name AS custom_role_name,
          (SELECT c.is_head FROM coaches c WHERE c.user_id = u.id) AS is_head,
-         (SELECT c.id FROM coaches c WHERE c.user_id = u.id) AS coach_id
+         (SELECT c.id FROM coaches c WHERE c.user_id = u.id) AS coach_id,
+         (SELECT c.specialization FROM coaches c WHERE c.user_id = u.id) AS specialization,
+         (SELECT c.certifications FROM coaches c WHERE c.user_id = u.id) AS certifications,
+         (SELECT c.experience_years FROM coaches c WHERE c.user_id = u.id) AS experience_years
        FROM users u LEFT JOIN branches br ON br.id = u.branch_id LEFT JOIN roles r ON r.id = u.custom_role_id
        ${role ? 'WHERE u.role = ?' : ''} ORDER BY u.role, u.name`
     )
@@ -144,6 +147,44 @@ router.post('/users', requirePerm('staff.manage'), (req, res) => {
   });
   if (req.body?.customRoleId) assignRole(req.user, id, req.body.customRoleId, req.ip);
   res.status(201).json({ id, credentials: { email: email.trim(), password } });
+});
+
+const STAFF_ROLES = ['coach', 'admin', 'manager'];
+
+/** Edit a staff member's details. Only a full Admin can edit an admin account. Players are edited via /students. */
+router.patch('/users/:id', requirePerm('staff.manage'), (req, res) => {
+  const id = Number(req.params.id);
+  const target = db.prepare('SELECT id, name, email, mobile, role FROM users WHERE id = ?').get(id);
+  if (!target || !STAFF_ROLES.includes(target.role)) throw new HttpError(404, 'Staff member not found');
+  if (target.role === 'admin' && !ownerLevel(req.user)) throw new HttpError(403, 'Only a full Admin can change an admin account');
+
+  const body = req.body ?? {};
+  const name = typeof body.name === 'string' ? body.name.trim() : undefined;
+  const email = typeof body.email === 'string' ? body.email.trim() : undefined;
+  if (name !== undefined && !name) throw new HttpError(400, 'name is required');
+  if (email !== undefined && !/^\S+@\S+\.\S+$/.test(email)) throw new HttpError(400, 'a valid email is required');
+  if (email && db.prepare('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(email, id)) throw new HttpError(409, 'Email already in use');
+  const exp = body.experience_years;
+  if (exp !== undefined && exp !== null && exp !== '' && !(Number.isInteger(Number(exp)) && Number(exp) >= 0 && Number(exp) <= 60))
+    throw new HttpError(400, 'experience_years must be a whole number from 0 to 60');
+
+  const user = { ...(name ? { name } : {}), ...(email ? { email } : {}), ...('mobile' in body ? { mobile: String(body.mobile ?? '').trim() || null } : {}) };
+  const coach =
+    target.role === 'coach'
+      ? Object.fromEntries(
+          ['specialization', 'certifications', 'experience_years']
+            .filter((k) => k in body)
+            .map((k) => [k, body[k] === '' || body[k] == null ? null : k === 'experience_years' ? Number(body[k]) : String(body[k]).trim() || null])
+        )
+      : {};
+  tx(() => {
+    if (Object.keys(user).length)
+      db.prepare(`UPDATE users SET ${Object.keys(user).map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...Object.values(user), id);
+    if (Object.keys(coach).length)
+      db.prepare(`UPDATE coaches SET ${Object.keys(coach).map((k) => `${k} = ?`).join(', ')} WHERE user_id = ?`).run(...Object.values(coach), id);
+    audit(req.user.id, 'user', id, 'update', { name: target.name, email: target.email, mobile: target.mobile }, { ...user, ...coach }, req.ip);
+  });
+  res.json({ ok: true });
 });
 
 /** Soft delete / reactivate (FR-A09). Only a full Admin can change another admin's account. */

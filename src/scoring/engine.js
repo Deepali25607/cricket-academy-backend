@@ -16,7 +16,7 @@ const q = lazyStatements({
      WHERE a.student_id = ? AND s.date BETWEEN ? AND ?`,
   drills: `SELECT status FROM drill_assignments
      WHERE student_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ?`,
-  roster: `SELECT st.id, u.name, st.age_group, st.playing_role, st.batch_id, b.name AS batch_name, b.skill_level
+  roster: `SELECT st.id, st.user_id, u.name, st.age_group, st.playing_role, st.batch_id, b.name AS batch_name, b.skill_level
      FROM students st JOIN users u ON u.id = st.user_id LEFT JOIN batches b ON b.id = st.batch_id
      WHERE u.status = 'active' ORDER BY u.name`,
 });

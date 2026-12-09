@@ -24,6 +24,35 @@ router.get('/', (req, res) => {
   res.json({ students: list });
 });
 
+/** Deactivated players, so they can be found and reactivated (they drop out of the main list). */
+router.get('/inactive', requirePerm('players.manage'), (req, res) => {
+  const ids = visibleStudentIds(req.user);
+  const allowed = ids && new Set(ids);
+  const rows = db
+    .prepare(
+      `SELECT st.id, st.user_id, u.name, u.email, st.playing_role, b.name AS batch_name
+       FROM students st JOIN users u ON u.id = st.user_id LEFT JOIN batches b ON b.id = st.batch_id
+       WHERE u.status <> 'active' ORDER BY u.name`
+    )
+    .all()
+    .filter((s) => !allowed || allowed.has(s.id));
+  res.json({ students: rows });
+});
+
+/** The editable record behind the Edit player form. */
+router.get('/:id/details', requirePerm('players.manage'), (req, res) => {
+  assertStudentAccess(req.user, req.params.id);
+  const s = db
+    .prepare(
+      `SELECT st.id, st.user_id, u.name, u.email, u.mobile, u.status, st.dob, st.gender, st.playing_role,
+         st.batting_hand, st.bowling_style, st.batch_id
+       FROM students st JOIN users u ON u.id = st.user_id WHERE st.id = ?`
+    )
+    .get(Number(req.params.id));
+  if (!s) throw new HttpError(404, 'Student not found');
+  res.json({ student: s });
+});
+
 router.get('/:id/profile', (req, res) => {
   assertStudentAccess(req.user, req.params.id);
   const profile = buildProfile(Number(req.params.id), req.user);
@@ -141,17 +170,26 @@ router.patch('/:id', requirePerm('players.manage'), (req, res) => {
   assertStudentAccess(req.user, id);
   const changes = Object.fromEntries(Object.entries(req.body ?? {}).filter(([k]) => EDITABLE.includes(k)));
   if ('batch_id' in changes) assertBatchInScope(req.user, changes.batch_id);
-  const errors = validateStudent({ name: 'x', email: 'x@x.x', ...changes });
+  const body = req.body ?? {};
+  const email = typeof body.email === 'string' ? body.email.trim() : undefined;
+  const errors = validateStudent({ name: 'x', email: email ?? 'x@x.x', ...changes });
   if (errors.length) throw new HttpError(400, errors.join('; '));
+  if (email && db.prepare('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(email, before.user_id))
+    throw new HttpError(409, `A user with email ${email} already exists`);
+  // A new date of birth moves the player to the matching age group unless one is given.
+  if (changes.dob && !('age_group' in body)) changes.age_group = ageGroupFor(changes.dob) || before.age_group;
 
   tx(() => {
     if (Object.keys(changes).length) {
       const sets = Object.keys(changes).map((k) => `${k} = ?`).join(', ');
       db.prepare(`UPDATE students SET ${sets} WHERE id = ?`).run(...Object.values(changes).map((v) => v ?? null), id);
     }
-    if (req.body?.name?.trim()) db.prepare('UPDATE users SET name = ? WHERE id = ?').run(req.body.name.trim(), before.user_id);
+    if (body.name?.trim()) db.prepare('UPDATE users SET name = ? WHERE id = ?').run(body.name.trim(), before.user_id);
+    if (email) db.prepare('UPDATE users SET email = ? WHERE id = ?').run(email, before.user_id);
+    if ('mobile' in body) db.prepare('UPDATE users SET mobile = ? WHERE id = ?').run(String(body.mobile ?? '').trim() || null, before.user_id);
     const action = 'batch_id' in changes && changes.batch_id !== before.batch_id ? 'transfer' : 'update';
-    audit(req.user.id, 'student', id, action, before, changes, req.ip);
+    const contact = { ...(email ? { email } : {}), ...('mobile' in body ? { mobile: body.mobile || null } : {}), ...(body.name?.trim() ? { name: body.name.trim() } : {}) };
+    audit(req.user.id, 'student', id, action, before, { ...changes, ...contact }, req.ip);
   });
   res.json({ ok: true });
 });

@@ -666,6 +666,47 @@ describe('Security regressions (findings from the audit)', () => {
   });
 });
 
+describe('Edit and deactivate players and staff', () => {
+  test('a player can be edited, deactivated and reactivated', async () => {
+    const created = await admin.post('/students', { name: 'Edit Me', email: `edit.${RUN}@x.test` });
+    ok(created, 201);
+    const id = created.body.studentId;
+    const d = await admin.get(`/students/${id}/details`);
+    ok(d);
+    ok(await admin.patch(`/students/${id}`, { name: 'Edited Player', email: `edited.${RUN}@x.test`, mobile: '9890000001', dob: '2011-05-06' }));
+    const after = (await admin.get(`/students/${id}/details`)).body.student;
+    assert.deepEqual([after.name, after.email, after.mobile, after.dob], ['Edited Player', `edited.${RUN}@x.test`, '9890000001', '2011-05-06']);
+    assert.equal((await admin.patch(`/students/${id}`, { email: 'admin@academy.test' })).status, 409);
+    ok(await admin.patch(`/users/${d.body.student.user_id}/status`, { status: 'inactive' }));
+    assert.ok(!(await admin.get('/students')).body.students.some((s) => s.id === id), 'deactivated player leaves the list');
+    assert.ok((await admin.get('/students/inactive')).body.students.some((s) => s.id === id), 'and shows in the deactivated list');
+    ok(await admin.patch(`/users/${d.body.student.user_id}/status`, { status: 'active' }));
+    assert.ok((await admin.get('/students')).body.students.some((s) => s.id === id));
+  });
+  test('only people who manage players see details or the deactivated list', async () => {
+    const id = students[0].id;
+    for (const c of [imran, manager, parent, student]) {
+      denied(await c.get(`/students/${id}/details`));
+      denied(await c.get('/students/inactive'));
+    }
+  });
+  test('a staff member can be edited; validation and admin protection hold', async () => {
+    const created = await admin.post('/users', { name: 'Edit Coach', email: `ecoach.${RUN}@x.test`, role: 'coach', specialization: 'batting' });
+    ok(created, 201);
+    const id = created.body.id;
+    ok(await admin.patch(`/users/${id}`, { name: 'Edited Coach', mobile: '9890000002', specialization: 'fitness', experience_years: 4, certifications: 'Level 1' }));
+    const u = (await admin.get('/users')).body.users.find((x) => x.id === id);
+    assert.deepEqual([u.name, u.mobile, u.specialization, u.experience_years, u.certifications], ['Edited Coach', '9890000002', 'fitness', 4, 'Level 1']);
+    assert.equal((await admin.patch(`/users/${id}`, { email: 'coach@academy.test' })).status, 409);
+    assert.equal((await admin.patch(`/users/${id}`, { name: ' ' })).status, 400);
+    assert.equal((await admin.patch(`/users/${id}`, { experience_years: -1 })).status, 400);
+    denied(await admin.patch(`/users/${student.user.id}`, { name: 'Not staff' }));
+    denied(await frontoffice.patch(`/users/${admin.user.id}`, { name: 'Takeover' }));
+    denied(await manager.patch(`/users/${id}`, { name: 'Read-only manager' }));
+    denied(await imran.patch(`/users/${id}`, { name: 'Coach' }));
+  });
+});
+
 describe('Media delivery', () => {
   test('a real video uploads and is served as video with nosniff and a sandbox policy', async () => {
     const sid = [...coachVisible][0];
